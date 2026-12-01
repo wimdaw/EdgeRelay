@@ -12,6 +12,9 @@
  *
  * v1 不含附件上传、工具桥接、Gateway CBOR 传输与状态化线程复用。
  */
+// WebSocket：Workers 构建时由 esbuild alias 把 `ws` 替换为
+// src/vendor/ws-workers.ts（原生 WebSocket 兼容层）；
+// Node / EdgeOne 构建保持使用 npm 的 `ws`。业务代码无需区分平台。
 import WebSocket from "ws";
 import type { Env } from "../types";
 import { getKV } from "../storage/blob-store";

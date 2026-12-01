@@ -430,7 +430,7 @@ type DuckMessage = {
   files: DuckAiFilePart[];
 };
 
-function normalizeMessages(value: unknown): DuckMessage[] {
+async function normalizeMessages(value: unknown): Promise<DuckMessage[]> {
   if (!Array.isArray(value)) return [];
   const messages: DuckMessage[] = [];
   let pendingImages: DuckAiImagePart[] = [];
@@ -438,7 +438,7 @@ function normalizeMessages(value: unknown): DuckMessage[] {
     if (!entry || typeof entry !== "object") continue;
     const message = entry as Record<string, unknown>;
     const content = contentToText(message.content);
-    const images = extractImageParts(message.content);
+    const images = await extractImageParts(message.content);
     if (message.role === "tool" || message.role === "function") {
       // duck.ai 没有 tool role：客户端回传的工具结果编码为上游可读 user 文本
       const name = typeof message.name === "string" ? message.name : "";
@@ -927,7 +927,7 @@ export async function handleDuckAiRequest(input: {
   imageGeneration?: unknown;
 }): Promise<Response> {
   const clientTools = normalizeToolDefinitions(input.tools);
-  let messages = normalizeMessages(input.messages);
+  let messages = await normalizeMessages(input.messages);
   if (messages.length === 0) {
     return new Response(JSON.stringify({ error: { message: "messages 不能为空", type: "invalid_request_error" } }), { status: 400 });
   }

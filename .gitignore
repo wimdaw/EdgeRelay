@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-workers/
 .vite/
 .void/
 .env
@@ -11,3 +12,5 @@ shots/
 .void-wrangler.jsonc
 *.log
 .env*
+# Wrangler 本地状态（含本地 D1 数据库文件，不应提交）
+.wrangler/

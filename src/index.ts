@@ -43,14 +43,23 @@ const corsMiddleware = cors({
 });
 app.use("*", corsMiddleware);
 
-// 2. 健康检查（附带实例探针：同一 Node 进程内 instance 不变、requests 递增，便于确认热复用）
+// 2. 健康检查（附带实例探针：同一进程内 instance 不变、requests 递增，便于确认热复用）
 const INSTANCE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 let instanceRequests = 0;
+
+/** 按实际绑定推断运行平台，部署后可据此核对适配是否生效 */
+function detectEngine(env: any): string {
+  return env?.DB && typeof env.DB.prepare === "function" ? "cloudflare-workers" : "edgeone-pages";
+}
+function detectStorage(env: any): string {
+  return env?.DB && typeof env.DB.prepare === "function" ? "cloudflare-d1" : "edgeone-blob";
+}
+
 app.get("/health", (c) =>
   c.json({
     status: "ok",
-    engine: "edgeone-pages",
-    storage: "edgeone-blob",
+    engine: detectEngine(c.env),
+    storage: detectStorage(c.env),
     instance: INSTANCE_ID,
     requests: ++instanceRequests,
     ctxKeys: (globalThis as any).__EO_CTX_KEYS ?? null,

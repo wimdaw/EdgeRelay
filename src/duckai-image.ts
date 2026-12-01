@@ -1,4 +1,5 @@
-import { deflateSync } from "node:zlib";
+// deflate 走平台适配层：Node 用 node:zlib，Workers 用 CompressionStream
+import { deflate } from "./vendor/deflate";
 import * as jpeg from "./vendor/jpeg-js/index.cjs";
 
 /** Duck.ai 上游只接受的图片类型（实测 JPEG data URL 会被 400 拒绝） */
@@ -18,18 +19,18 @@ const DATA_URL_PATTERN = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=]+)$/i;
  * 支持 part.type 为 image_url / input_image / image，也支持 Anthropic 风格的 base64 source。
  * 无法识别或不支持的格式会被静默跳过，不影响同一条消息里的文本部分。
  */
-export function extractImageParts(content: unknown): DuckAiImagePart[] {
+export async function extractImageParts(content: unknown): Promise<DuckAiImagePart[]> {
   if (!Array.isArray(content)) return [];
   const parts: DuckAiImagePart[] = [];
   for (const entry of content) {
     if (parts.length >= MAX_IMAGES) break;
-    const part = toImagePart(entry);
+    const part = await toImagePart(entry);
     if (part) parts.push(part);
   }
   return parts;
 }
 
-function toImagePart(entry: unknown): DuckAiImagePart | null {
+async function toImagePart(entry: unknown): Promise<DuckAiImagePart | null> {
   if (!entry || typeof entry !== "object") return null;
   const part = entry as Record<string, unknown>;
   const type = typeof part.type === "string" ? part.type : "";
@@ -60,7 +61,7 @@ function resolveDataUrl(part: Record<string, unknown>): string | null {
 }
 
 /** 把任意 data URL 归一成上游可接受的形式：PNG/WebP 直通，JPEG 转 PNG */
-function normalizeToUpstream(dataUrl: string): DuckAiImagePart | null {
+async function normalizeToUpstream(dataUrl: string): Promise<DuckAiImagePart | null> {
   const match = DATA_URL_PATTERN.exec(dataUrl.trim());
   if (!match) return null;
   const base64 = match[2].replace(/\s+/g, "");
@@ -77,7 +78,7 @@ function normalizeToUpstream(dataUrl: string): DuckAiImagePart | null {
     return { type: "image", mimeType: mime, image: `data:${mime};base64,${base64}` };
   }
   if (mime === "image/jpeg") {
-    const png = convertJpegToPng(bytes);
+    const png = await convertJpegToPng(bytes);
     if (!png) return null;
     return { type: "image", mimeType: "image/png", image: png };
   }
@@ -107,7 +108,7 @@ function sniffMime(bytes: Uint8Array): string | null {
 }
 
 /** JPEG 解码 -> 最近邻缩放到 MAX_EDGE -> 重新编码为 PNG data URL */
-function convertJpegToPng(bytes: Uint8Array): string | null {
+async function convertJpegToPng(bytes: Uint8Array): Promise<string | null> {
   try {
     const decoded = jpeg.decode(bytes, {
       useTArray: true,
@@ -118,7 +119,7 @@ function convertJpegToPng(bytes: Uint8Array): string | null {
     });
     if (!decoded || !decoded.width || !decoded.height) return null;
     const scaled = downscale(decoded.width, decoded.height, decoded.data as Uint8Array, MAX_EDGE);
-    const png = encodePng(scaled.width, scaled.height, scaled.data);
+    const png = await encodePng(scaled.width, scaled.height, scaled.data);
     return `data:image/png;base64,${Buffer.from(png).toString("base64")}`;
   } catch {
     return null;
@@ -181,7 +182,7 @@ function pngChunk(type: string, data: Uint8Array): Uint8Array {
 }
 
 /** 极简 PNG 编码器：RGBA8 + filter 0 + zlib deflate（避免引入 pngjs 依赖） */
-function encodePng(width: number, height: number, rgba: Uint8Array): Uint8Array {
+async function encodePng(width: number, height: number, rgba: Uint8Array): Promise<Uint8Array> {
   const stride = width * 4;
   const raw = new Uint8Array((stride + 1) * height);
   for (let y = 0; y < height; y++) {
@@ -200,7 +201,7 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Uint8Array 
   ihdr[12] = 0;
 
   const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const idat = deflateSync(raw, { level: 6 });
+  const idat = await deflate(raw);
   return new Uint8Array(Buffer.concat([
     signature,
     Buffer.from(pngChunk("IHDR", new Uint8Array(ihdr))),

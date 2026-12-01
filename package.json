@@ -1,19 +1,24 @@
 {
-  "name": "edgerelay-edgeone",
+  "name": "edgerelay-pages",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "部署在腾讯云 EdgeOne Pages + Blob 数据库上的合规 AI API 网关 (OpenAI 兼容接口)",
-  "main": "cloud-functions/[[default]].js",
+  "description": "部署在 Cloudflare Pages / Workers + D1 上的合规 AI API 网关 (OpenAI 兼容接口)",
+  "main": "dist-workers/index.js",
   "scripts": {
     "build:console": "npm --prefix console install --legacy-peer-deps --no-audit --no-fund && npm --prefix console run build",
     "build:site-html": "node scripts/build-site-html.mjs",
     "build:assets": "node scripts/build-assets.mjs",
     "build:check": "node scripts/check-undefined.mjs",
     "build:typecheck": "tsc --noEmit -p tsconfig.server.json",
-    "build:bundle": "node scripts/build-bundle.mjs",
-    "build": "npm run build:typecheck && npm run build:check && npm run build:console && npm run build:site-html && npm run build:assets && npm run build:bundle",
-    "deploy": "npm run build && edgeone makers deploy --json",
+    "build:workers": "node scripts/build-workers.mjs",
+    "build": "npm run build:typecheck && npm run build:check && npm run build:console && npm run build:site-html && npm run build:assets && npm run build:workers",
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:preview": "npm run build && wrangler deploy --env dev",
+    "db:create": "wrangler d1 create edgerelay-db",
+    "db:init": "wrangler d1 execute edgerelay-db --remote --file=db/d1/0000_kv_store.sql",
+    "db:init:local": "wrangler d1 execute edgerelay-db --local --file=db/d1/0000_kv_store.sql",
+    "dev": "wrangler dev",
     "test": "node tests/test-email-code.mjs && node tests/test-auth-policy.mjs && node tests/test-model-case-insensitive.mjs && node tests/test-upstream-url.mjs && node tests/test-antigravity-translate.mjs && node tests/test-zcode-region.mjs && node tests/test-trae-region.mjs && node tests/test-trae-handler.mjs && node tests/test-qoder-cosy.mjs && node tests/test-awsquick-wire.mjs && node tests/test-awsquick-retry.mjs && node tests/test-web-tool-bridge.mjs && node tests/test-model-config.mjs && node tests/test-runner.mjs",
     "dev:ui": "npm --prefix console run dev"
   },
@@ -22,14 +27,17 @@
     "@wreq-js/binding-linux-x64-gnu": "^3.2.0",
     "hono": "^4.12.27",
     "parse5": "^7.3.0",
+    "worker-mailer": "^1.3.1",
     "wreq-js": "^3.2.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251001.0",
     "@types/node": "^20.17.0",
     "@types/ws": "^8.5.12",
     "edgeone": "^1.6.41",
     "esbuild": "^0.28.2",
-    "typescript": "^5.9.2"
+    "typescript": "^5.9.2",
+    "wrangler": "^4.151.1"
   }
 }

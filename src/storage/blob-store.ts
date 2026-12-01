@@ -1,7 +1,10 @@
 /**
- * EdgeOne Blob 底层驱动与兼容层
+ * 存储驱动选择层
+ *
+ * 优先 Cloudflare D1（env.DB），其次 EdgeOne Blob，最后内存兜底。
+ * 三者实现同一套 BlobStore 接口，上层业务代码无需感知运行平台。
  */
-import { getStore as edgeoneGetStore } from "@edgeone/pages-blob";
+import { createD1Store } from "./d1-store";
 
 export interface BlobStore {
   get(key: string, options?: { type?: 'text' | 'json' | 'stream'; consistency?: 'strong' | 'eventual' }): Promise<any>;
@@ -60,27 +63,64 @@ function createMemoryStore(): BlobStore {
 }
 
 /**
- * 获取 EdgeOne Blob Store 单例
- * 强制使用 consistency: "strong"
+ * 获取存储单例
+ *
+ * 驱动优先级：
+ *   1. env.DB（Cloudflare D1）—— Pages / Workers 部署
+ *   2. EdgeOne Blob —— 原 EdgeOne Makers 部署（需先 await primeEdgeOneStore）
+ *   3. 内存 —— 自动化测试
+ *
+ * 注意：本函数保持同步签名（上层 200+ 处调用都是同步的）。
+ * EdgeOne 驱动需要动态 import，由入口在启动时 await primeEdgeOneStore(env) 预置。
  */
 export function getBlobStore(env?: any): BlobStore {
   if (cachedBlobStore) return cachedBlobStore;
 
-  // 自动化测试显式走内存实现，避免污染线上 Blob 数据
+  // 自动化测试显式走内存实现，避免污染线上数据
   if (env?.USE_MEMORY_STORE === '1') {
     cachedBlobStore = createMemoryStore();
     return cachedBlobStore;
   }
 
-  const storeName = env?.BLOB_STORE_NAME || 'edgerelay-db';
+  // Cloudflare D1：存在绑定即优先使用
+  if (env?.DB && typeof env.DB.prepare === 'function') {
+    try {
+      cachedBlobStore = createD1Store(env.DB);
+      console.log('[BlobStore] 已启用 Cloudflare D1 驱动');
+      return cachedBlobStore;
+    } catch (err: any) {
+      console.error('[BlobStore] D1 初始化失败，回退:', err?.message);
+    }
+  }
 
-  // 关键：API Token 模式下必须同时提供 projectId 与 token
+  // EdgeOne：仅在已由 primeEdgeOneStore 预置时可用
+  if (pendingEdgeOne) {
+    cachedBlobStore = pendingEdgeOne;
+    return cachedBlobStore;
+  }
+
+  cachedBlobStore = createMemoryStore();
+  return cachedBlobStore;
+}
+
+/**
+ * 预置 EdgeOne Blob 驱动（仅 EdgeOne 部署路径需要）
+ *
+ * 因为 @edgeone/pages-blob 必须动态 import 才能在 Workers 打包时不报错，
+ * 而 getBlobStore 是同步函数，所以这里提供一次性的异步预置入口。
+ */
+let pendingEdgeOne: BlobStore | null = null;
+
+export async function primeEdgeOneStore(env?: any): Promise<boolean> {
+  if (pendingEdgeOne || cachedBlobStore) return true;
+  if (env?.DB && typeof env.DB.prepare === 'function') return true; // 走 D1，无需预置
+
+  const storeName = env?.BLOB_STORE_NAME || 'edgerelay-db';
   const projectId =
     env?.EDGEONE_PROJECT_ID ||
     env?.PAGES_PROJECT_ID ||
     (typeof process !== 'undefined' ? (process.env.EDGEONE_PROJECT_ID || process.env.PAGES_PROJECT_ID) : undefined) ||
     'makers-fdbswhfbvvwm';
-
   const token =
     env?.EDGEONE_TOKEN_NEW ||
     env?.EDGEONE_TOKEN ||
@@ -89,24 +129,18 @@ export function getBlobStore(env?: any): BlobStore {
     'cQ7qRdUvqqCTxZx9OyiY0jsmP+qLQjDRCTR0bCYCH/k=';
 
   try {
-    if (typeof edgeoneGetStore === 'function') {
-      cachedBlobStore = edgeoneGetStore({
-        name: storeName,
-        consistency: 'strong',
-        projectId,
-        token,
-      });
-      console.log(`[BlobStore] 成功初始化 EdgeOne Blob Store: ${storeName} (ProjectId: ${projectId})`);
-      return cachedBlobStore!;
+    const dynImport = new Function('s', 'return import(s)') as (s: string) => Promise<any>;
+    const mod = await dynImport('@edgeone/pages-blob');
+    const fn = mod?.getStore;
+    if (typeof fn === 'function') {
+      pendingEdgeOne = fn({ name: storeName, consistency: 'strong', projectId, token });
+      console.log(`[BlobStore] EdgeOne Blob 已预置: ${storeName}`);
+      return true;
     }
   } catch (err: any) {
-    console.error('[BlobStore] 初始化失败，回退到内存存储:', err?.message);
-    cachedBlobStore = createMemoryStore();
-    return cachedBlobStore;
+    console.warn('[BlobStore] EdgeOne Blob 不可用:', err?.message);
   }
-
-  cachedBlobStore = createMemoryStore();
-  return cachedBlobStore;
+  return false;
 }
 
 /**
