@@ -1,0 +1,82 @@
+name: Deploy pages branch to Cloudflare Workers
+
+# 只在 pages 分支推送时触发，不影响 main / edgeone
+on:
+  push:
+    branches:
+      - pages
+  workflow_dispatch:
+
+# 同一时间只允许一个部署，新推送会取消排队中的旧任务
+concurrency:
+  group: deploy-edgerelay-pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            console/package-lock.json
+
+      - name: Install root dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build console (frontend)
+        run: |
+          cd console
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+          cd ..
+
+      - name: Build site HTML and assets
+        # 这两个脚本会把 public/ 的产物内嵌进 src/generated-assets.ts，
+        # 并生成首页模板。构建期拉不到线上站点信息时会自动用默认品牌。
+        run: |
+          node scripts/build-site-html.mjs
+          node scripts/build-assets.mjs
+
+      - name: Build Workers bundle
+        run: node scripts/build-workers.mjs
+
+      - name: Apply D1 migrations
+        # 表结构是幂等的（IF NOT EXISTS），每次部署跑一遍不会有副作用
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler d1 execute edgerelay-db --remote \
+            --file=db/d1/0000_kv_store.sql
+
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      - name: Smoke test
+        # 部署后立刻探一次健康检查，失败即让整个 workflow 标红
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" \
+              https://edgerelay.wimdaw.workers.dev/health || true)
+            if [ "$code" = "200" ]; then
+              echo "健康检查通过："
+              cat /tmp/health.json
+              exit 0
+            fi
+            echo "第 $i 次探测返回 $code，等待重试..."
+            sleep 6
+          done
+          echo "健康检查失败"
+          cat /tmp/health.json || true
+          exit 1

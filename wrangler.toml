@@ -1,14 +1,12 @@
-# EdgeRelay —— Cloudflare Pages / Workers + D1
+# EdgeRelay —— Cloudflare Workers + D1
 #
 # 从 edgeone 分支适配而来：业务逻辑不变，仅替换运行时与存储驱动。
 #
-# 首次部署步骤：
-#   1. npx wrangler d1 create edgerelay-db
-#      把返回的 database_id 填到下面 [[d1_databases]]
-#   2. npx wrangler d1 execute edgerelay-db --remote --file=db/d1/0000_kv_store.sql
-#   3. npx wrangler secret put ENCRYPTION_KEY
-#      npx wrangler secret put SESSION_SECRET
-#   4. npm run build:workers && npx wrangler deploy
+# 部署方式：
+#   手动：npm run build && npx wrangler deploy
+#   自动：push 到 pages 分支后由 GitHub Actions 触发（见 .github/workflows/deploy-pages.yml）
+#
+# 密钥（ENCRYPTION_KEY / SESSION_SECRET）用 wrangler secret 注入，不写在此文件。
 
 name = "edgerelay"
 main = "dist-workers/index.js"
@@ -17,7 +15,7 @@ compatibility_date = "2026-02-24"
 # worker-mailer 依赖 cloudflare:sockets；nodejs_compat 提供 Buffer / node:buffer 等兼容层
 compatibility_flags = ["nodejs_compat"]
 
-# 静态资源（前端 console + public 目录）
+# 静态资源（前端 console 构建产物 + public 目录）
 [assets]
 directory = "dist"
 binding = "ASSETS"
@@ -28,8 +26,7 @@ run_worker_first = ["/", "/api/*", "/v1/*", "/login", "/dashboard/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "edgerelay-db"
-# 替换为 `wrangler d1 create` 返回的 database_id
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "dafa5a90-a868-4198-8616-85f8215a4a4e"
 
 [observability]
 enabled = true
@@ -37,12 +34,3 @@ enabled = true
 # 非敏感配置放这里；密钥用 wrangler secret 注入
 [vars]
 BILLING_CURRENCY = "CNY"
-
-# 开发环境：wrangler dev 时使用本地 D1
-[env.dev]
-name = "edgerelay-dev"
-
-[[env.dev.d1_databases]]
-binding = "DB"
-database_name = "edgerelay-db-dev"
-database_id = "00000000-0000-0000-0000-000000000000"
