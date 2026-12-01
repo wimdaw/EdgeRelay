@@ -1,36 +1,25 @@
-# EdgeRelay —— Cloudflare Workers + D1
+# EdgeRelay —— Cloudflare Pages + D1
 #
-# 从 edgeone 分支适配而来：业务逻辑不变，仅替换运行时与存储驱动。
+# 本项目部署到 Cloudflare Pages（不是 Workers）。
+# Pages 的运行时是 Workers，但部署方式、配置入口不同：
+#   - 入口文件名固定为 _worker.js（由 scripts/build-pages.mjs 生成）
+#   - D1 与环境变量在 Pages 项目设置里绑定，不写在此文件
+#   - 用 `wrangler pages deploy` 部署，或用 Git 集成自动构建
 #
-# 部署方式：
-#   手动：npm run build && npx wrangler deploy
-#   自动：push 到 pages 分支后由 GitHub Actions 触发（见 .github/workflows/deploy-pages.yml）
-#
-# 密钥（ENCRYPTION_KEY / SESSION_SECRET）用 wrangler secret 注入，不写在此文件。
+# 本文件只保留 Pages 命令需要的项目名，以及本地开发时的兼容配置。
 
-name = "edgerelay"
-main = "dist-workers/index.js"
+name = "relay-ai"
 compatibility_date = "2026-02-24"
-
-# worker-mailer 依赖 cloudflare:sockets；nodejs_compat 提供 Buffer / node:buffer 等兼容层
+# worker-mailer 依赖 cloudflare:sockets；nodejs_compat 提供 Buffer 等兼容层
 compatibility_flags = ["nodejs_compat"]
+# Pages 要求声明构建输出目录
+pages_build_output_dir = "dist-pages"
 
-# 静态资源（前端 console 构建产物 + public 目录）
-[assets]
-directory = "dist"
-binding = "ASSETS"
-# 根路径交给 Worker 处理，做动态 SEO 渲染与 SPA 回退
-not_found_handling = "single-page-application"
-run_worker_first = ["/", "/api/*", "/v1/*", "/login", "/dashboard/*"]
-
+# 本地开发（wrangler pages dev）时使用；线上绑定在 Pages 项目设置里配置
 [[d1_databases]]
 binding = "DB"
 database_name = "edgerelay-db"
 database_id = "dafa5a90-a868-4198-8616-85f8215a4a4e"
 
-[observability]
-enabled = true
-
-# 非敏感配置放这里；密钥用 wrangler secret 注入
 [vars]
 BILLING_CURRENCY = "CNY"
