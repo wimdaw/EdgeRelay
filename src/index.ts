@@ -49,10 +49,15 @@ let instanceRequests = 0;
 
 /** 按实际绑定推断运行平台，部署后可据此核对适配是否生效 */
 function detectEngine(env: any): string {
-  return env?.DB && typeof env.DB.prepare === "function" ? "cloudflare-workers" : "edgeone-pages";
+  if (env?.DB && typeof env.DB.prepare === "function") {
+    // Pages 会注入 CF_PAGES 标记，据此区分 Pages 与独立 Worker
+    return env?.CF_PAGES ? "cloudflare-pages" : "cloudflare-workers";
+  }
+  // 无 D1 绑定时为本地/其他运行时
+  return "unknown";
 }
 function detectStorage(env: any): string {
-  return env?.DB && typeof env.DB.prepare === "function" ? "cloudflare-d1" : "edgeone-blob";
+  return env?.DB && typeof env.DB.prepare === "function" ? "cloudflare-d1" : "unknown";
 }
 
 app.get("/health", (c) =>

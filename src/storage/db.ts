@@ -1188,7 +1188,7 @@ export async function getAnnouncements(env: any): Promise<AnnouncementRecord[]> 
       {
         id: "anno_welcome",
         title: "欢迎使用 Relay AI API 边缘网关",
-        content: "系统已成功迁移并运行于腾讯云 EdgeOne Pages + Blob 强一致性数据库。",
+        content: "系统已成功迁移并运行于 Cloudflare Pages + D1 数据库。",
         popup: 0,
         enabled: 1,
         created_at: now,

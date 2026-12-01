@@ -19,11 +19,11 @@ const siteUrl = process.env.SITE_INFO_URL || "https://relay.own.cloudns.nz/api/s
 
 const DEFAULT_SITE = {
   siteName: "Relay",
-  siteDescription: "部署在 EdgeOne 边缘的 AI API 网关，用统一 OpenAI 兼容接口接入、路由和派发多家大模型服务。",
+  siteDescription: "部署在 Cloudflare 边缘的 AI API 网关，用统一 OpenAI 兼容接口接入、路由和派发多家大模型服务。",
   siteLogoUrl: "/logo.png",
   siteHomepage: "",
-  heroBadge: "跑在 EdgeOne 全球边缘节点",
-  heroTitle: "部署在 EdgeOne 边缘的合规 AI API 网关",
+  heroBadge: "跑在 Cloudflare 全球边缘节点",
+  heroTitle: "部署在 Cloudflare 边缘的合规 AI API 网关",
   heroSubtitle: "用统一 OpenAI 兼容接口，接入、路由和治理多家大模型服务。合法授权上游、透明计费、哈希链审计——面向开发者与企业的正规聚合分发平台。",
   supportEmail: "hackerxiaow@gmail.com",
   icpNumber: "待办理",
@@ -41,13 +41,39 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+/**
+ * 品牌归一化：线上若仍跑着旧版本（EdgeOne 时期）的配置，
+ * 拉下来的文案会带旧品牌。构建期统一纠正，避免产物被污染。
+ */
+function normalizeBrand(value) {
+  if (typeof value === "string") {
+    return value
+      .split("腾讯云 EdgeOne Pages 边缘").join("Cloudflare Pages 边缘")
+      .split("腾讯云 EdgeOne").join("Cloudflare")
+      .split("EdgeOne Pages + Blob 开源架构").join("Cloudflare Pages + D1 开源架构")
+      .split("EdgeOne Blob").join("Cloudflare D1")
+      .split("EdgeOne Pages").join("Cloudflare Pages")
+      .split("EdgeOne 全球边缘节点").join("Cloudflare 全球边缘节点")
+      .split("EdgeOne 边缘").join("Cloudflare 边缘")
+      .split("EdgeOne 节点").join("Cloudflare 节点")
+      .split("EdgeOne").join("Cloudflare");
+  }
+  if (Array.isArray(value)) return value.map(normalizeBrand);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = normalizeBrand(v);
+    return out;
+  }
+  return value;
+}
+
 let site = DEFAULT_SITE;
 try {
   const res = await fetch(siteUrl, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const fetched = await res.json();
   if (!fetched?.siteName) throw new Error("invalid site payload");
-  site = { ...DEFAULT_SITE, ...fetched };
+  site = normalizeBrand({ ...DEFAULT_SITE, ...fetched });
   console.log(`[build-site-html] 已读取线上站点信息：${site.siteName}`);
 } catch (e) {
   console.warn(`[build-site-html] 获取线上站点信息失败，使用 Relay 默认品牌：${e.message}`);

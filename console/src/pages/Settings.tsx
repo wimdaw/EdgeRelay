@@ -175,7 +175,7 @@ export default function Settings() {
         <div className="grid gap-3 md:grid-cols-2">
           <Field label="站点名称"><Input value={String(s.siteName ?? "")} onChange={(e) => set("siteName", e.target.value)} /></Field>
           <Field label="站点主页（可选，用于 Logo 跳转）"><Input value={String(s.siteHomepage ?? "")} onChange={(e) => set("siteHomepage", e.target.value)} placeholder="https://..." /></Field>
-          <Field label="首页徽章标签（Hero Badge）"><Input value={String(s.heroBadge ?? "跑在 EdgeOne 全球边缘节点")} onChange={(e) => set("heroBadge", e.target.value)} /></Field>
+          <Field label="首页徽章标签（Hero Badge）"><Input value={String(s.heroBadge ?? "跑在 Cloudflare 全球边缘节点")} onChange={(e) => set("heroBadge", e.target.value)} /></Field>
           <Field label="底部技术支持邮箱"><Input value={String(s.supportEmail ?? "hackerxiaow@gmail.com")} onChange={(e) => set("supportEmail", e.target.value)} /></Field>
           <Field label="聊天室机器人名字" hint="聊天室内 @ 该名字触发机器人回复"><Input value={String(s.chatBotName ?? "Relay 助手")} onChange={(e) => set("chatBotName", e.target.value)} placeholder="Relay 助手" /></Field>
           <Field label="聊天室机器人模型" hint="聊天室内 @ 机器人触发回复时使用的模型；✓ 为推荐">
@@ -216,7 +216,7 @@ export default function Settings() {
           <Field label="版权文案"><Input value={String(s.copyrightText ?? "")} onChange={(e) => set("copyrightText", e.target.value)} placeholder="留空自动使用 © 年份 站点名" /></Field>
           <Field label="GitHub 链接"><Input value={String(s.githubUrl ?? "")} onChange={(e) => set("githubUrl", e.target.value)} placeholder="https://github.com/...；留空则隐藏图标" /></Field>
           <div className="md:col-span-2"><Field label="首页主标语（Hero 标题）">
-            <Input value={String(s.heroTitle ?? "部署在 EdgeOne 边缘的合规 AI API 网关")} onChange={(e) => set("heroTitle", e.target.value)} />
+            <Input value={String(s.heroTitle ?? "部署在 Cloudflare 边缘的合规 AI API 网关")} onChange={(e) => set("heroTitle", e.target.value)} />
           </Field></div>
           <div className="md:col-span-2"><Field label="首页副标语介绍">
             <textarea className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink focus:border-brand focus:outline-none" rows={2}

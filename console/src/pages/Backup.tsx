@@ -264,7 +264,7 @@ export default function Backup() {
       {tab === "snapshots" && (
       <Card className="p-4 sm:p-5">
         <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold"><RefreshCw size={15} />站内快照</h2>
-        <p className="mb-4 text-xs text-muted">快照保存在 EdgeOne Blob 内，最多保留 10 份，不依赖 R2 等外部对象存储。</p>
+        <p className="mb-4 text-xs text-muted">快照保存在 Cloudflare D1 内，最多保留 10 份，不依赖 R2 等外部对象存储。</p>
         <div className="flex flex-wrap gap-2">
           <Button variant="soft" onClick={createSnapshot} disabled={!!backupBusy}><Save size={14} />{backupBusy === "snapshot" ? "生成中…" : "立即生成快照"}</Button>
           <Button variant="ghost" onClick={loadSnapshots} disabled={!!backupBusy}><RefreshCw size={14} />刷新快照</Button>

@@ -37,8 +37,8 @@ async function renderSpaHtml(env: Env): Promise<string> {
     siteDescription: desc,
     siteLogoUrl: logo,
     siteHomepage: s.siteHomepage ?? "",
-    heroBadge: s.heroBadge ?? "跑在 EdgeOne 全球边缘节点",
-    heroTitle: s.heroTitle ?? "部署在 EdgeOne 边缘的合规 AI API 网关",
+    heroBadge: s.heroBadge ?? "跑在 Cloudflare 全球边缘节点",
+    heroTitle: s.heroTitle ?? "部署在 Cloudflare 边缘的合规 AI API 网关",
     heroSubtitle: s.heroSubtitle ?? "用统一 OpenAI 兼容接口，接入、路由和治理多家大模型服务。合法授权上游、透明计费、哈希链审计——面向开发者与企业的正规聚合分发平台。",
     supportEmail: s.supportEmail ?? "hackerxiaow@gmail.com",
     icpNumber: s.icpNumber ?? "待办理",
@@ -55,7 +55,7 @@ async function renderSpaHtml(env: Env): Promise<string> {
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
 
-  const titleSuffix = s.heroTitle ?? "部署在 EdgeOne 边缘的合规 AI API 网关";
+  const titleSuffix = s.heroTitle ?? "部署在 Cloudflare 边缘的合规 AI API 网关";
   html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${esc(siteName)} — ${esc(titleSuffix)}</title>`);
   html = html.replace(/<meta\s+name="description"[^>]*>/gi, "");
   html = html.replace(/<meta\s+property="og:[^"]*"[^>]*>/gi, "");

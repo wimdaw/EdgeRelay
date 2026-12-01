@@ -2166,10 +2166,10 @@ const enPhrases: Record<string, string> = {
   "新密码（至少 10 位）": "New password (at least 10 characters)",
   "密码已重置，请登录": "Password reset. Please sign in",
   /* 官网首页（Landing）标题与标语整句 */
-  "跑在 EdgeOne 全球边缘节点": "Running on EdgeOne global edge nodes",
+  "跑在 Cloudflare 全球边缘节点": "Running on Cloudflare global edge nodes",
   "一个接口，接入主流模型": "One interface for mainstream models",
   "准备好接入边缘 AI 网关了？": "Ready to onboard the edge AI gateway?",
-  "部署在 EdgeOne 边缘的合规 AI API 网关": "Compliant AI API gateway on the EdgeOne edge",
+  "部署在 Cloudflare 边缘的合规 AI API 网关": "Compliant AI API gateway on the Cloudflare edge",
   "以控制台「模型」页和实际配置为准": "Refer to the console Models page and actual configuration",
   "一个平台覆盖 AI API 分发的全部关键环节": "One platform covering every key step of AI API distribution",
   "合规与安全，从第一天开始": "Compliance and security from day one",
