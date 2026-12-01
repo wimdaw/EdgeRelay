@@ -32,7 +32,7 @@ import {
   type ContentFlagRecord,
   type AppealRecord,
 } from "../types";
-import { sha256Hex, uuid, hashPassword } from "../crypto";
+import { sha256Hex, uuid } from "../crypto";
 import { ApiError, ErrorCode } from "../errors";
 
 /** 请求内 TTL 缓存：同一请求内同键只读一次 Blob */
@@ -1317,43 +1317,4 @@ export async function seedInitialData(env: any): Promise<void> {
   if (!existingPricing) {
     await store.setJSON("pricing:all", initialPricing);
   }
-
-  // 4. 默认管理员账号（仅当系统内还没有任何用户时创建）
-  await seedDefaultAdmin(env);
-}
-
-/**
- * 默认管理员账号
- *
- * 首次部署时自动创建，避免「注册需要邮箱验证码、但还没配 SMTP」导致无法登录后台。
- * 一旦系统内已有用户就跳过，不会覆盖或重置既有账号。
- */
-export const DEFAULT_ADMIN_EMAIL = "hackerxiaow@gmail.com";
-export const DEFAULT_ADMIN_PASSWORD = "yxy.@990524gdg";
-
-async function seedDefaultAdmin(env: any): Promise<void> {
-  const store = getBlobStore(env);
-  const allIds: string[] = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
-  if (allIds.length > 0) return; // 已有用户，不干预
-
-  const now = Math.floor(Date.now() / 1000);
-  const userId = uuid();
-  const passwordHash = await hashPassword(DEFAULT_ADMIN_PASSWORD);
-
-  const user: UserRecord = {
-    id: userId,
-    email: DEFAULT_ADMIN_EMAIL,
-    passwordHash,
-    role: "superadmin",
-    status: "active",
-    createdAt: now,
-    updatedAt: now,
-  } as UserRecord;
-
-  await store.setJSON(`user:${userId}`, user);
-  await store.setJSON(`idx:user:email:${encodeURIComponent(DEFAULT_ADMIN_EMAIL.toLowerCase())}`, { userId });
-  await store.setJSON("idx:users:all", [userId]);
-  userCache.set(userId, user);
-
-  await getOrCreateBalance(env, `user:${userId}`);
 }
