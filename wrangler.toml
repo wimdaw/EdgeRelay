@@ -11,11 +11,7 @@
 name = "relay-ai"
 compatibility_date = "2026-02-24"
 # worker-mailer 依赖 cloudflare:sockets；nodejs_compat 提供 Buffer 等兼容层
-# worker-mailer 依赖 cloudflare:sockets；nodejs_compat 提供 Buffer 等兼容层
-# unsafe-eval：duckai 渠道需要执行 duck.ai 下发的动态挑战脚本（new Function），
-#   Workers 默认禁止从字符串生成代码，缺这个标志会报
-#   "Code generation from strings disallowed for this context"。
-compatibility_flags = ["nodejs_compat", "unsafe-eval"]
+compatibility_flags = ["nodejs_compat"]
 # Pages 要求声明构建输出目录
 pages_build_output_dir = "dist-pages"
 
