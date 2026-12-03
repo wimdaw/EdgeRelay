@@ -461,16 +461,26 @@ async function fetchDuckChallenge(): Promise<string> {
   return solveDuckDuckGoChallenge(challenge, USER_AGENT);
 }
 
-/** ERR_BN_LIMIT 是上游对请求形态/瞬时风控的统一 418，重试一次通常即可恢复 */
-const DUCKAI_CHAT_RETRY_DELAYS_MS = [600, 1500];
+/** 上游 418 的两个子类型都是瞬时风控抖动，换新挑战重试即可恢复 */
+const DUCKAI_CHAT_RETRY_DELAYS_MS = [500, 1200, 2400];
+
+/**
+ * 418 里值得重试的子类型。
+ *
+ * - ERR_BN_LIMIT：出口 IP 的瞬时风控抖动（带齐请求头仍有约 10% 概率命中）；
+ * - ERR_CHALLENGE：挑战令牌被判失效。实测与求解质量无关 —— 同一条挑战在
+ *   原生 new Function 路径下也有约 40% 概率被判 ERR_CHALLENGE，重取一份
+ *   新挑战通常立刻通过。
+ */
+const RETRYABLE_DUCK_418 = ["ERR_BN_LIMIT", "ERR_CHALLENGE"];
 
 /**
  * 提交 /duckchat/v1/chat 并返回成功响应。
  *
- * 上游会在两种情况下回 418 + {"type":"ERR_BN_LIMIT"}：
- *   1. 请求缺少 Accept-Encoding（DEFAULT_HEADERS 已显式补上，见该常量注释）；
- *   2. 同一出口 IP 的瞬时风控抖动（实测带齐请求头仍有约 10% 概率命中）。
- * 第 2 种与内容无关、且同一挑战可复用重试，因此这里对 418 做有限退避重试；
+ * 上游的 418 有两种来源：
+ *   1. 请求缺少 Accept-Encoding —— 已由 DEFAULT_HEADERS 显式补上（见该常量注释）；
+ *   2. 瞬时风控抖动，见 RETRYABLE_DUCK_418。
+ * 第 2 种与请求内容无关，重取挑战后重试即可，因此这里做有限退避重试；
  * 其它状态码原样返回，交由调用方映射为业务错误。
  */
 async function postDuckChat(payload: unknown, timeoutMs: number): Promise<Response> {
@@ -499,10 +509,11 @@ async function postDuckChat(payload: unknown, timeoutMs: number): Promise<Respon
     );
     if (res.status !== 418) return res;
 
-    // 418 需要读掉 body 才能安全丢弃，同时据此判断是不是可重试的 ERR_BN_LIMIT
+    // 418 需要读掉 body 才能安全丢弃，同时据此判断是不是可重试的子类型
     const errText = await res.text().catch(() => "");
     last = new Response(errText, { status: res.status, headers: { "Content-Type": "application/json" } });
-    if (!errText.includes("ERR_BN_LIMIT") || attempt >= DUCKAI_CHAT_RETRY_DELAYS_MS.length) return last;
+    const retryable = RETRYABLE_DUCK_418.some((code) => errText.includes(code));
+    if (!retryable || attempt >= DUCKAI_CHAT_RETRY_DELAYS_MS.length) return last;
 
     // 挑战是一次性的：重试前重新取一份，避免用旧挑战再撞风控
     solvedChallenge = await fetchDuckChallenge();

@@ -128,6 +128,12 @@ function makeMockFetch(chatPlan) {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (plan === "challenge") {
+        return new Response('{"action":"error","status":418,"type":"ERR_CHALLENGE","overrideCode":"d78d"}', {
+          status: 418,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (plan === "refusal") {
         return new Response('{"action":"error","status":403,"type":"ERR_REFUSAL"}', {
           status: 403,
@@ -184,15 +190,23 @@ async function runWith(chatPlan) {
 
 /* 连续 418 超过重试上限，最终把 418 透出（不无限重试） */
 {
-  const { status, seen } = await runWith(["bn", "bn", "bn", "bn", "ok"]);
+  const { status, seen } = await runWith(["bn", "bn", "bn", "bn", "bn", "ok"]);
   ok("418 重试有上限", status === 418, `实际 ${status}`);
-  ok("重试次数受控（≤3 次 chat）", seen.chat <= 3, `实际 ${seen.chat}`);
+  ok("重试次数受控（≤4 次 chat）", seen.chat <= 4, `实际 ${seen.chat}`);
 }
 
-/* 非 ERR_BN_LIMIT 的 4xx 不重试，直接透出 */
+/* 418 ERR_CHALLENGE 同样重试（上游挑战抖动的正常表现，与求解质量无关） */
+{
+  const { status, seen } = await runWith(["challenge", "ok"]);
+  ok("418 ERR_CHALLENGE 重试后成功", status === 200, `实际 ${status}，chat 次数 ${seen.chat}`);
+  ok("ERR_CHALLENGE 触发了第二次 chat", seen.chat === 2, `实际 ${seen.chat}`);
+  ok("重试前重新取了挑战", seen.status >= 2, `status 次数 ${seen.status}`);
+}
+
+/* 非可重试的 4xx 不重试，直接透出 */
 {
   const { status, seen } = await runWith(["refusal", "ok"]);
-  ok("非 ERR_BN_LIMIT 不重试", status === 403 && seen.chat === 1, `status=${status} chat=${seen.chat}`);
+  ok("非可重试 418 不重试", status === 403 && seen.chat === 1, `status=${status} chat=${seen.chat}`);
 }
 
 if (fails.length) {
