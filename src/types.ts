@@ -33,6 +33,8 @@ export interface Env {
   EDGEONE_TOKEN?: string;
   EDGEONE_TOKEN_NEW?: string;
   BLOB_STORE_NAME?: string;
+  /** 出站中转鉴权令牌（可选，优先级高于后台保存的令牌） */
+  EGRESS_TOKEN?: string;
   [key: string]: unknown;
 }
 
@@ -167,6 +169,8 @@ export type UpstreamRoute = {
   providerSlug: string;
   providerKind: string;
   baseUrl: string;
+  /** 出站中转地址（空 = 直连）；该渠道的上游请求会经此中转发出 */
+  egressUrl?: string | null;
   authScheme: string;
   extraHeaders: Record<string, string>;
   providerKeyId: string;
@@ -252,6 +256,8 @@ export interface ProviderRecord {
   slug: string;
   kind: string; // openai_compat
   baseUrl: string;
+  /** 出站中转地址（空 = 直连）。出口 IP 被上游限流的渠道填这里 */
+  egressUrl?: string | null;
   authScheme: string; // bearer | x-api-key
   extraHeaders?: string | null; // JSON string
   status: "active" | "disabled";

@@ -9,6 +9,7 @@
  *  - quality / style 等 OpenAI 常见字段会被上游拒绝，必须过滤
  */
 import type { Env, UpstreamRoute } from "./types";
+import { egressFetch, resolveEgress, type Egress } from "./egress";
 
 export type ImageEngine = "agnes" | "codex" | "chatgptweb" | "duckai";
 
@@ -78,11 +79,12 @@ export async function generateAgnesImage(
   baseUrl: string,
   apiKey: string,
   body: Record<string, any>,
+  egress: Egress = null,
   timeoutMs = 100_000
 ): Promise<ImageResult> {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   try {
-    const resp = await fetch(`${cleanBase}/images/generations`, {
+    const resp = await egressFetch(egress, `${cleanBase}/images/generations`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(buildAgnesImageBody(body)),
@@ -135,7 +137,7 @@ export async function generateImageByRoute(
 ): Promise<ImageResult> {
   const engine = resolveImageEngine(route);
   if (engine === "agnes") {
-    return generateAgnesImage(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel });
+    return generateAgnesImage(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, await resolveEgress(env, route.egressUrl));
   }
   if (engine === "codex") {
     const { generateCodexImage } = await import("./oauth/codex");
