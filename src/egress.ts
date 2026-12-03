@@ -5,23 +5,52 @@
  * 会按来源 IP 做限流，返回 429 / error code 1015。换 key、换请求头都无效，
  * 只能把请求交给另一条出口代发。
  *
- * 做法：渠道上配置 egressUrl（EdgeOne 中转地址），该渠道的所有上游请求打包成信封
- * 发给中转，由中转用自己的出口发出，再把状态码与响应体原样带回。
+ * 做法：渠道上配置 egressUrl（中转地址），该渠道的所有上游请求打包成信封发给中转，
+ * 由中转用自己的出口发出，再把状态码与响应体原样带回。
+ *
+ * 令牌来源（优先级从高到低）：
+ *   1. 环境变量 EGRESS_TOKEN
+ *   2. 后台「出站中转」里保存的令牌（AES-GCM 加密存库，后台可改）
  *
  * 约定：
  *   - egressUrl 为空 = 直连（默认行为，零开销）
  *   - egressUrl 必须是 https 地址，末尾斜杠自动去掉
- *   - 鉴权令牌来自环境变量 EGRESS_TOKEN，与中转侧的 PROXY_TOKEN 一致
  */
 import type { Env } from "./types";
+import { decryptSecret } from "./crypto";
+import { getSettings } from "./settings";
 
 export type Egress = { url: string; token: string } | null;
 
-/** 把渠道上的 egressUrl + 环境变量解析成可用的中转配置；无效或不配置时返回 null（直连） */
-export function resolveEgress(env: Env, egressUrl?: string | null): Egress {
+/** 令牌短缓存：避免每个上游请求都读一次配置（同一 isolate 内 30 秒） */
+let tokenCache: { value: string; at: number } | null = null;
+const TOKEN_CACHE_TTL_MS = 30_000;
+
+async function resolveToken(env: Env): Promise<string> {
+  const fromEnv = String((env as any)?.EGRESS_TOKEN || "").trim();
+  if (fromEnv) return fromEnv;
+  if (tokenCache && Date.now() - tokenCache.at < TOKEN_CACHE_TTL_MS) return tokenCache.value;
+  try {
+    const settings = await getSettings(env);
+    const enc = settings.egressTokenEnc;
+    const value = enc ? await decryptSecret(env, enc) : "";
+    tokenCache = { value, at: Date.now() };
+    return value;
+  } catch {
+    return "";
+  }
+}
+
+/** 后台保存令牌后调用，立即生效，不用等缓存过期 */
+export function invalidateEgressTokenCache(): void {
+  tokenCache = null;
+}
+
+/** 把渠道上的 egressUrl 解析成可用的中转配置；未配置或非法时返回 null（直连） */
+export async function resolveEgress(env: Env, egressUrl?: string | null): Promise<Egress> {
   const url = String(egressUrl || "").trim().replace(/\/+$/, "");
   if (!url || !/^https:\/\//i.test(url)) return null;
-  return { url, token: String((env as any)?.EGRESS_TOKEN || "") };
+  return { url, token: await resolveToken(env) };
 }
 
 /**
@@ -33,7 +62,7 @@ export async function egressFetch(egress: Egress, target: string, init: RequestI
   if (!egress) return fetch(target, init);
 
   if (!egress.token) {
-    throw new Error("该渠道配置了出站中转，但服务端未设置 EGRESS_TOKEN");
+    throw new Error("该渠道配置了出站中转，但后台未保存中转令牌");
   }
 
   const headers = new Headers((init.headers as any) || {});

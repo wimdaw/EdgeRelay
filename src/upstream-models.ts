@@ -208,7 +208,7 @@ async function fetchProviderUpstreamModelsRaw(
     if (activeKey) {
       try {
         const plainKey = await decryptSecret(env, activeKey.encryptedKey);
-        const mRes = await egressFetch(resolveEgress(env, prov.egressUrl), joinApiPath(prov.baseUrl, "/v1/models"), {
+        const mRes = await egressFetch(await resolveEgress(env, prov.egressUrl), joinApiPath(prov.baseUrl, "/v1/models"), {
           headers: { authorization: `Bearer ${plainKey}` },
           signal: AbortSignal.timeout(15000),
         });

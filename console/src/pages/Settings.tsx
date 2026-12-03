@@ -6,6 +6,7 @@ import Announcements from "./Announcements";
 type SmtpCfg = { enabled: boolean; host: string; port: number; username: string; from: string; passwordSet: boolean };
 type OAuthCfg = { github: { enabled: boolean; clientId: string; secretSet: boolean }; google: { enabled: boolean; clientId: string; secretSet: boolean } };
 type EpayCfg = { enabled: boolean; gateway: string; pid: string; hasKey: boolean; channels: string[]; minAmount: number; maxAmount: number; productName: string };
+type EgressCfg = { hasToken: boolean };
 
 /** 易支付支持的支付方式（与后端 set_epay 的白名单一致） */
 const EPAY_CHANNELS: { key: string; label: string }[] = [
@@ -25,7 +26,9 @@ export default function Settings() {
   const [webhook, setWebhook] = useState("");
   const [epay, setEpay] = useState<EpayCfg | null>(null);
   const [epayKey, setEpayKey] = useState("");
-  const [tab, setTab] = useState<"billing" | "moderation" | "compliance" | "webhook" | "site" | "smtp" | "oauth" | "epay" | "announcements">("billing");
+  const [egress, setEgress] = useState<EgressCfg | null>(null);
+  const [egressToken, setEgressToken] = useState("");
+  const [tab, setTab] = useState<"billing" | "moderation" | "compliance" | "webhook" | "site" | "smtp" | "egress" | "oauth" | "epay" | "announcements">("billing");
   /** 聊天室机器人模型候选：全部启用模型（按渠道分组渲染） */
   const [botModels, setBotModels] = useState<Array<{ id: string; provider: string; slug: string; kind?: string }>>([]);
   useEffect(() => {
@@ -40,6 +43,7 @@ export default function Settings() {
     adminAction<{ smtp: SmtpCfg }>("get_smtp").then((d) => setSmtp(d.smtp)).catch(() => setSmtp(null));
     adminAction<{ oauth: OAuthCfg }>("get_oauth").then((d) => setOauth(d.oauth)).catch(() => setOauth(null));
     adminAction<{ epay: EpayCfg }>("get_epay").then((d) => setEpay(d.epay)).catch(() => setEpay(null));
+    adminAction<{ egress: EgressCfg }>("get_egress").then((d) => setEgress(d.egress)).catch(() => setEgress(null));
     fetch("/api/site").then((r) => r.json()).then(setSite).catch(() => {});
   }, []);
 
@@ -64,6 +68,7 @@ export default function Settings() {
           ["webhook", "Webhook 与安全"],
           ["site", "站点信息"],
           ["smtp", "发件配置"],
+          ["egress", "出站中转"],
           ["oauth", "第三方登录"],
           ["epay", "支付配置"],
           ["announcements", "公告"],
@@ -279,6 +284,47 @@ export default function Settings() {
             }}>保存 SMTP 配置</Button></div>
           </div>
         )}
+      </Card>
+      )}
+
+      {/* 出站中转 */}
+      {tab === "egress" && (
+      <Card className="p-4 sm:p-5">
+        <h2 className="mb-1 text-sm font-semibold">出站中转令牌</h2>
+        <p className="mb-4 text-xs text-muted">
+          部分上游会按来源 IP 限流（典型是 Cloudflare 出口访问 agnes 返回 429 / error code 1015）。
+          在渠道里填上「出站中转」地址后，该渠道的请求会交给中转代发。这里保存中转的鉴权令牌，
+          与中转侧的 PROXY_TOKEN 一致；加密存储，保存后立即生效。
+        </p>
+        <div className="grid grid-cols-1 gap-3 sm:max-w-md">
+          <Field label={`中转令牌${egress?.hasToken ? "（已配置，留空保持不变）" : "（未配置）"}`}>
+            <Input
+              type="password"
+              value={egressToken}
+              onChange={(e) => setEgressToken(e.target.value)}
+              placeholder={egress?.hasToken ? "留空保持不变，输入新值可覆盖" : "粘贴中转令牌"}
+            />
+          </Field>
+        </div>
+        <div className="mt-4 flex gap-2">
+          <Button onClick={async () => {
+            if (!egressToken.trim()) return toast("请先填写令牌", "err");
+            try {
+              await adminAction("set_egress", { token: egressToken.trim() });
+              toast("中转令牌已保存（加密存储）");
+              setEgressToken("");
+              setEgress({ hasToken: true });
+            } catch (err) { toast((err as Error).message, "err"); }
+          }}>保存令牌</Button>
+          <Button variant="ghost" onClick={async () => {
+            try {
+              await adminAction("set_egress", { token: "" });
+              toast("中转令牌已清除");
+              setEgressToken("");
+              setEgress({ hasToken: false });
+            } catch (err) { toast((err as Error).message, "err"); }
+          }}>清除令牌</Button>
+        </div>
       </Card>
       )}
 

@@ -616,7 +616,7 @@ export async function refreshVideoTask(env: Env, rec: VideoTaskRecord): Promise<
   if (isWaitingSlot(rec)) return rec;
   const upstreamKey = await videoTaskKey(env, rec);
   if (!upstreamKey) return rec;
-  const poll = await pollAgnesVideo(rec.baseUrl, upstreamKey, rec.upstreamTaskId, rec.upstreamModel, resolveEgress(env, rec.egressUrl));
+  const poll = await pollAgnesVideo(rec.baseUrl, upstreamKey, rec.upstreamTaskId, rec.upstreamModel, await resolveEgress(env, rec.egressUrl));
   if (poll.ok) {
     rec.status = poll.status;
     rec.progress = poll.progress;

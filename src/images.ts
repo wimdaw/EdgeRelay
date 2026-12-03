@@ -137,7 +137,7 @@ export async function generateImageByRoute(
 ): Promise<ImageResult> {
   const engine = resolveImageEngine(route);
   if (engine === "agnes") {
-    return generateAgnesImage(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, resolveEgress(env, route.egressUrl));
+    return generateAgnesImage(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, await resolveEgress(env, route.egressUrl));
   }
   if (engine === "codex") {
     const { generateCodexImage } = await import("./oauth/codex");

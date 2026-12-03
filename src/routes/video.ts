@@ -229,7 +229,7 @@ export async function runVideoCreate(
     for (const route of routes) {
       attempts++;
       const upstreamKey = route.encryptedKey ? await decryptSecret(env, route.encryptedKey) : "";
-      const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, resolveEgress(env, route.egressUrl));
+      const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, await resolveEgress(env, route.egressUrl));
 
       if (!submit.ok) {
         // 排队已满属于平台侧的全局限制，换账号也没用，且不能计入 Key 健康度
@@ -357,7 +357,7 @@ export async function runVideoCreate(
         await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
         const upstreamKey = await keyOf(env, record);
         if (!upstreamKey) break;
-        const poll = await pollAgnesVideo(record.baseUrl, upstreamKey, record.upstreamTaskId, record.upstreamModel, resolveEgress(env, record.egressUrl));
+        const poll = await pollAgnesVideo(record.baseUrl, upstreamKey, record.upstreamTaskId, record.upstreamModel, await resolveEgress(env, record.egressUrl));
         if (poll.ok) {
           record.status = poll.status;
           record.progress = poll.progress;
@@ -654,7 +654,7 @@ export async function retryQueuedVideoTask(env: Env, rec: VideoTaskRecord): Prom
 
   for (const route of candidates.slice(0, MAX_VIDEO_ROUTES)) {
     const upstreamKey = route.encryptedKey ? await decryptSecret(env, route.encryptedKey) : "";
-    const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, resolveEgress(env, route.egressUrl));
+    const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, await resolveEgress(env, route.egressUrl));
 
     if (!submit.ok) {
       if (isQueueFullError(submit.code, submit.error)) {

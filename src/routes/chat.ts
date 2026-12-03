@@ -436,7 +436,7 @@ export async function runChatPipeline(
       const route = candidateRoutes[routeIdx];
       attempts++;
       // 该渠道若配置了出站中转，则本次所有上游请求都经中转发出
-      const egress = resolveEgress(env, route.egressUrl);
+      const egress = await resolveEgress(env, route.egressUrl);
       // 429 原地退避重试只在「最后一条路由」上保留：还有候选路由（多 Key 池）时
       // 换下一个 Key 比原地等待 1.5s/3s 快得多，故障转移延迟从 ~4.5s/路由降到 ~0
       const routeRetries = routeIdx + 1 < candidateRoutes.length ? 1 : PER_ROUTE_RETRIES;

@@ -51,6 +51,7 @@ import { readKeyHealth } from "../key-health";
 import { mapLimit } from "../storage/cache";
 import { UNIFIED_MODEL_PRIORITY, normalizeModels, planProviderSync } from "../model-config";
 import { fetchProviderUpstreamModels } from "../upstream-models";
+import { invalidateEgressTokenCache } from "../egress";
 
 export const adminRouter = new Hono<{ Bindings: Env }>();
 
@@ -217,6 +218,7 @@ adminRouter.post("/actions", async (c) => {
       "get_smtp",
       "get_oauth",
       "get_epay",
+      "get_egress",
       "list_announcements",
       "list_upstream_models",
       "list_redeem_codes",
@@ -271,6 +273,7 @@ adminRouter.post("/actions", async (c) => {
         "delete_pricing",
         "set_settings",
         "set_smtp",
+        "set_egress",
         "delete_audit_log",
         "clear_audit_logs",
         "upsert_site_logo",
@@ -1504,6 +1507,21 @@ adminRouter.post("/actions", async (c) => {
         }
         await updateSettings(env, patch);
         return done(null, "settings", "smtp");
+      }
+      case "get_egress": {
+        const s = await getSettings(env);
+        return json({ ok: true, egress: { hasToken: !!s.egressTokenEnc } });
+      }
+      case "set_egress": {
+        // 只传 token 一个字段：undefined = 保持不变，空串 = 清空
+        const token = typeof p.token === "string" ? p.token.trim() : undefined;
+        const patch: Partial<PlatformSettings> = {};
+        if (token !== undefined) {
+          patch.egressTokenEnc = token ? await encryptSecret(env, token) : null;
+          invalidateEgressTokenCache();
+        }
+        await updateSettings(env, patch);
+        return done(null, "settings", "egress");
       }
       case "get_epay": {
         const s = await getSettings(env);
