@@ -1,8 +1,13 @@
 /**
  * Duck.ai AI Chat 适配器（免 Key 免费对话）
- * 基于 node:vm 原生微沙箱在 Node.js / EdgeOne 运行时内秒级求解反滥用挑战。
+ * 在进程内用 Function 构造器执行上游下发的挑战脚本，秒级求解反滥用挑战。
+ *
+ * 注意：不能用 node:vm —— Cloudflare Workers 只有 unenv 的空实现，
+ * runInContext 会直接抛 "not implemented"，导致 Pages 部署上整条渠道不可用。
+ * 这里改为把 stubs + 挑战脚本拼成一段函数体，用 new Function 执行：
+ * 两个运行时都支持，且我们本来就通过 stubs 自己构造了伪 DOM 全局，
+ * 不需要 vm 的隔离能力（脚本来自 duck.ai，不处理不可信用户输入）。
  */
-import { createContext, runInContext } from "node:vm";
 import { parseFragment, serialize } from "parse5";
 import crypto from "node:crypto";
 import { extractImageParts, type DuckAiImagePart } from "./duckai-image";
@@ -326,6 +331,22 @@ function buildHtmlLookup(js: string): Record<string, { html: string; count: numb
   return lookup;
 }
 
+/**
+ * 在同一个函数作用域里执行 stubs 与挑战脚本，并返回挑战脚本的结果。
+ *
+ * 用 new Function 而不是 node:vm：
+ *   - Cloudflare Workers 的 node:vm 是 unenv 空壳，runInContext 直接抛错；
+ *   - stubs 自己构造了 document/window/navigator 等伪全局，
+ *     不依赖 vm 的 context 隔离就能让挑战脚本跑起来。
+ * stubs 与挑战脚本共享同一个作用域，所以挑战脚本能直接读到 __ua / __HTML_LOOKUP 等变量。
+ */
+function runChallengeInScope(stubs: string, challengeJs: string): unknown {
+  // 挑战脚本本身是一个 async IIFE，返回 Promise；这里把它作为最后一条表达式求值后返回。
+  const body = `"use strict";\n${stubs}\nreturn (\n${challengeJs}\n);`;
+  const fn = new Function(body) as () => unknown;
+  return fn();
+}
+
 export async function solveDuckDuckGoChallenge(challenge: string, userAgent = USER_AGENT): Promise<string> {
   if (!challenge || challenge.length > 262144) throw new Error("Duck.ai challenge is empty or too large");
   const js = Buffer.from(challenge, "base64").toString("utf8");
@@ -336,26 +357,22 @@ export async function solveDuckDuckGoChallenge(challenge: string, userAgent = US
     JSON.stringify(buildHtmlLookup(js))
   );
 
-  const sandbox = {};
-  createContext(sandbox);
-  runInContext(stubs, sandbox);
   const startedAt = Date.now();
-  const resultPromise = runInContext(js, sandbox);
-  const result = await resultPromise;
+  const result = (await runChallengeInScope(stubs, js)) as Record<string, any> | null;
   const elapsedMs = Date.now() - startedAt;
 
-  const clientHashes = Array.isArray(result?.client_hashes) ? result.client_hashes : [];
+  const clientHashes = Array.isArray(result?.client_hashes) ? result!.client_hashes : [];
   if (clientHashes.length === 0) throw new Error("Duck.ai challenge returned empty client_hashes");
   clientHashes[0] = userAgent;
 
-  result.client_hashes = await Promise.all(
+  result!.client_hashes = await Promise.all(
     clientHashes.map(async (h: unknown) => crypto.createHash("sha256").update(String(h)).digest("base64"))
   );
 
   const origin = "https://duck.ai";
   const bundlePath = "/dist/duckai-dist/entry.duckai.js";
-  result.meta = {
-    ...result.meta,
+  result!.meta = {
+    ...result!.meta,
     origin,
     stack: `Error\nat l (${origin}${bundlePath}:2:1695625)\nat async ${origin}${bundlePath}:2:1519117`,
     duration: String(elapsedMs),
