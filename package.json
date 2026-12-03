@@ -18,7 +18,7 @@
     "db:init": "wrangler d1 execute edgerelay-db --remote --file=db/d1/0000_kv_store.sql",
     "db:init:local": "wrangler d1 execute edgerelay-db --local --file=db/d1/0000_kv_store.sql",
     "dev": "wrangler pages dev dist-pages",
-    "test": "node tests/test-email-code.mjs && node tests/test-auth-policy.mjs && node tests/test-model-case-insensitive.mjs && node tests/test-upstream-url.mjs && node tests/test-antigravity-translate.mjs && node tests/test-zcode-region.mjs && node tests/test-trae-region.mjs && node tests/test-trae-handler.mjs && node tests/test-qoder-cosy.mjs && node tests/test-awsquick-wire.mjs && node tests/test-awsquick-retry.mjs && node tests/test-web-tool-bridge.mjs && node tests/test-model-config.mjs && node tests/test-runner.mjs",
+    "test": "node tests/test-email-code.mjs && node tests/test-auth-policy.mjs && node tests/test-model-case-insensitive.mjs && node tests/test-upstream-url.mjs && node tests/test-antigravity-translate.mjs && node tests/test-zcode-region.mjs && node tests/test-trae-region.mjs && node tests/test-trae-handler.mjs && node tests/test-qoder-cosy.mjs && node tests/test-awsquick-wire.mjs && node tests/test-awsquick-retry.mjs && node tests/test-web-tool-bridge.mjs && node tests/test-model-config.mjs && node tests/test-duckai-chat-headers.mjs && node tests/test-runner.mjs",
     "dev:ui": "npm --prefix console run dev"
   },
   "dependencies": {

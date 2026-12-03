@@ -52,11 +52,31 @@ const CHAT_URL = `${BASE_URL}/duckchat/v1/chat`;
 const MODELS_URL = `${BASE_URL}/duckchat/v1/models`;
 const FE_VERSION_PATTERN = /serp_\d{8}_\d{6}_[A-Z]{2}-[0-9a-f]{20,40}/;
 const DEFAULT_FE_VERSION = "serp_20260424_180649_ET-0bdc33b2a02ebf8f235def65d887787f694720a1";
+
+/**
+ * 从首页 HTML 解析 x-fe-version。
+ *
+ * 上游改版后不再在 HTML 里直接拼出 `serp_<日期>_<时间>_<区>-<sha>`，
+ * 而是拆成两个属性：data-version-tag="serp_20261202_172003_ET" 与
+ * data-version-sha="60927726..."，需要自己拼起来。
+ * 旧格式仍保留匹配，避免回滚或 A/B 时取不到值。
+ */
+export function parseFeVersion(html: string): string | null {
+  const tag = html.match(/data-version-tag="([^"]+)"/)?.[1];
+  const sha = html.match(/data-version-sha="([^"]+)"/)?.[1];
+  if (tag && sha) return `${tag}-${sha}`;
+  return html.match(FE_VERSION_PATTERN)?.[0] ?? null;
+}
 const USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
 const DEFAULT_HEADERS: Record<string, string> = {
   Accept: "*/*",
   "Accept-Language": "en-US,en;q=0.9",
+  // duck.ai 的 /duckchat/v1/chat 现在强制要求请求带 Accept-Encoding：
+  // 缺失时上游直接返回 418 ERR_BN_LIMIT（形如 {"action":"error","status":418,
+  // "type":"ERR_BN_LIMIT","overrideCode":"d0d7"}），与限流无关。
+  // undici/Node 的 GET 会自动补这个头（status 因此正常），POST 不会，必须显式声明。
+  "Accept-Encoding": "gzip, deflate, br",
   "Cache-Control": "no-cache",
   Origin: BASE_URL,
   Pragma: "no-cache",
@@ -351,7 +371,7 @@ async function getFeVersion(): Promise<string> {
     const res = await fetchDuckWithRetry(`${BASE_URL}/`, { headers: { "User-Agent": USER_AGENT } }, 10000);
     if (res.ok) {
       const html = await res.text();
-      const version = html.match(FE_VERSION_PATTERN)?.[0];
+      const version = parseFeVersion(html);
       if (version) {
         feVersionCache = { version, expiresAt: Date.now() + 10 * 60 * 1000 };
         return version;
@@ -398,6 +418,81 @@ function makeDuckDuckGoFeSignals(): string {
     end: Math.max(delta + 20 + Math.floor(Math.random() * 71), 3000),
   };
   return Buffer.from(JSON.stringify(payload)).toString("base64");
+}
+
+/**
+ * 取一次 x-vqd-hash-1 挑战并求解。
+ * 上游把「解挑战 + 提交」绑定在一次调用里，两者失败语义相同，故合并到一处。
+ */
+async function fetchDuckChallenge(): Promise<string> {
+  const statusRes = await fetchDuckWithRetry(
+    STATUS_URL,
+    { headers: { ...DEFAULT_HEADERS, "x-vqd-accept": "1", "User-Agent": USER_AGENT } },
+    15000
+  );
+  if (!statusRes.ok) {
+    if (statusRes.status === 429) {
+      throw Object.assign(new Error("Duck.ai 上游按 IP 限流（HTTP 429），请稍后重试"), {
+        status: 429,
+        code: "rate_limited",
+      });
+    }
+    throw new Error(`Duck.ai status 返回 HTTP ${statusRes.status}`);
+  }
+  const challenge = statusRes.headers.get("x-vqd-hash-1");
+  if (!challenge) throw new Error("Duck.ai 没有返回挑战令牌");
+  return solveDuckDuckGoChallenge(challenge, USER_AGENT);
+}
+
+/** ERR_BN_LIMIT 是上游对请求形态/瞬时风控的统一 418，重试一次通常即可恢复 */
+const DUCKAI_CHAT_RETRY_DELAYS_MS = [600, 1500];
+
+/**
+ * 提交 /duckchat/v1/chat 并返回成功响应。
+ *
+ * 上游会在两种情况下回 418 + {"type":"ERR_BN_LIMIT"}：
+ *   1. 请求缺少 Accept-Encoding（DEFAULT_HEADERS 已显式补上，见该常量注释）；
+ *   2. 同一出口 IP 的瞬时风控抖动（实测带齐请求头仍有约 10% 概率命中）。
+ * 第 2 种与内容无关、且同一挑战可复用重试，因此这里对 418 做有限退避重试；
+ * 其它状态码原样返回，交由调用方映射为业务错误。
+ */
+async function postDuckChat(payload: unknown, timeoutMs: number): Promise<Response> {
+  let solvedChallenge = await fetchDuckChallenge();
+  let last: Response | null = null;
+
+  for (let attempt = 0; attempt <= DUCKAI_CHAT_RETRY_DELAYS_MS.length; attempt++) {
+    const feVersion = await getFeVersion();
+    const res = await fetchDuckWithRetry(
+      CHAT_URL,
+      {
+        method: "POST",
+        headers: {
+          ...DEFAULT_HEADERS,
+          Accept: "text/event-stream",
+          "Content-Type": "application/json",
+          "User-Agent": USER_AGENT,
+          "x-ddg-journey-id": crypto.randomUUID().replaceAll("-", ""),
+          "x-fe-signals": makeDuckDuckGoFeSignals(),
+          "x-fe-version": feVersion,
+          "x-vqd-hash-1": solvedChallenge,
+        },
+        body: JSON.stringify(payload),
+      },
+      timeoutMs
+    );
+    if (res.status !== 418) return res;
+
+    // 418 需要读掉 body 才能安全丢弃，同时据此判断是不是可重试的 ERR_BN_LIMIT
+    const errText = await res.text().catch(() => "");
+    last = new Response(errText, { status: res.status, headers: { "Content-Type": "application/json" } });
+    if (!errText.includes("ERR_BN_LIMIT") || attempt >= DUCKAI_CHAT_RETRY_DELAYS_MS.length) return last;
+
+    // 挑战是一次性的：重试前重新取一份，避免用旧挑战再撞风控
+    solvedChallenge = await fetchDuckChallenge();
+    await sleep(DUCKAI_CHAT_RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * 300));
+  }
+
+  return last!;
 }
 
 function resolveModel(model: string): string {
@@ -943,26 +1038,7 @@ export async function handleDuckAiRequest(input: {
   await acquireDuckSlot();
   try {
   const requestedModel = resolveModel(input.model);
-  const statusRes = await fetchDuckWithRetry(STATUS_URL, {
-    headers: { ...DEFAULT_HEADERS, "x-vqd-accept": "1", "User-Agent": USER_AGENT },
-  }, 15000);
-  if (!statusRes.ok) {
-    if (statusRes.status === 429) {
-      return new Response(JSON.stringify({ error: { message: "Duck.ai 上游按 IP 限流（HTTP 429），请稍后重试", type: "rate_limit_error", code: "rate_limited" } }), {
-        status: 429,
-        headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "5", "Cache-Control": "no-store" },
-      });
-    }
-    throw new Error(`Duck.ai status 返回 HTTP ${statusRes.status}`);
-  }
-  const challenge = statusRes.headers.get("x-vqd-hash-1");
-  if (!challenge) throw new Error("Duck.ai 没有返回挑战令牌");
-
-  const [solvedChallenge, feVersion, publicKey] = await Promise.all([
-    solveDuckDuckGoChallenge(challenge, USER_AGENT),
-    getFeVersion(),
-    getDurablePublicKey(),
-  ]);
+  const publicKey = await getDurablePublicKey();
 
   const payload = {
     model: requestedModel,
@@ -980,20 +1056,18 @@ export async function handleDuckAiRequest(input: {
     },
   };
 
-  const upstream = await fetchDuckWithRetry(CHAT_URL, {
-    method: "POST",
-    headers: {
-      ...DEFAULT_HEADERS,
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      "User-Agent": USER_AGENT,
-      "x-ddg-journey-id": crypto.randomUUID().replaceAll("-", ""),
-      "x-fe-signals": makeDuckDuckGoFeSignals(),
-      "x-fe-version": feVersion,
-      "x-vqd-hash-1": solvedChallenge,
-    },
-    body: JSON.stringify(payload),
-  }, 50000);
+  let upstream: Response;
+  try {
+    upstream = await postDuckChat(payload, 50000);
+  } catch (err: any) {
+    if (err?.status === 429) {
+      return new Response(JSON.stringify({ error: { message: err.message, type: "rate_limit_error", code: "rate_limited" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "5", "Cache-Control": "no-store" },
+      });
+    }
+    throw err;
+  }
 
   if (!upstream.ok) {
     const errText = await upstream.text().catch(() => "");
@@ -1033,24 +1107,7 @@ function normalizeImageCount(value: unknown): number | null {
 
 /** 调一次 upstream chat，收集最终生成图（原始 b64，不做 data URL 转换） */
 async function requestDuckAiImages(model: string, prompt: string): Promise<DuckAiGeneratedImage[]> {
-  const statusRes = await fetchDuckWithRetry(STATUS_URL, {
-    headers: { ...DEFAULT_HEADERS, "x-vqd-accept": "1", "User-Agent": USER_AGENT },
-  }, 15000);
-  if (!statusRes.ok) {
-    const status = statusRes.status;
-    if (status === 429) {
-      throw Object.assign(new Error("Duck.ai 上游按 IP 限流（HTTP 429），请稍后重试"), { status, code: "rate_limited" });
-    }
-    throw Object.assign(new Error(`Duck.ai status 返回 HTTP ${status}`), { status });
-  }
-  const challenge = statusRes.headers.get("x-vqd-hash-1");
-  if (!challenge) throw new Error("Duck.ai 没有返回挑战令牌");
-
-  const [solvedChallenge, feVersion, publicKey] = await Promise.all([
-    solveDuckDuckGoChallenge(challenge, USER_AGENT),
-    getFeVersion(),
-    getDurablePublicKey(),
-  ]);
+  const publicKey = await getDurablePublicKey();
 
   const payload = {
     model,
@@ -1067,20 +1124,7 @@ async function requestDuckAiImages(model: string, prompt: string): Promise<DuckA
     },
   };
 
-  const upstream = await fetchDuckWithRetry(CHAT_URL, {
-    method: "POST",
-    headers: {
-      ...DEFAULT_HEADERS,
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      "User-Agent": USER_AGENT,
-      "x-ddg-journey-id": crypto.randomUUID().replaceAll("-", ""),
-      "x-fe-signals": makeDuckDuckGoFeSignals(),
-      "x-fe-version": feVersion,
-      "x-vqd-hash-1": solvedChallenge,
-    },
-    body: JSON.stringify(payload),
-  }, 120000);
+  const upstream = await postDuckChat(payload, 120000);
 
   if (!upstream.ok) {
     const errText = await upstream.text().catch(() => "");
