@@ -1,0 +1,187 @@
+/**
+ * tests/test-duckai-chat-headers.mjs
+ * Duck.ai 对话请求形态回归测试。
+ *
+ * 背景（2026-12 线上故障）：
+ *   duck.ai 的 /duckchat/v1/chat 现在强制要求请求带 Accept-Encoding。
+ *   缺失时上游直接返回 418 + {"type":"ERR_BN_LIMIT","overrideCode":"d0d7"}，
+ *   表现与「IP 限流」完全一样，极易被误判成出口 IP 被封。
+ *   undici / Node fetch 会给 GET 自动补这个头（所以 /status 一直正常），
+ *   但 POST 不会，于是 status 通过、chat 必挂。
+ *
+ *   实测对照（同一出口 IP，各 3 轮）：
+ *     不带 Accept-Encoding          → 3/3 全 418
+ *     带 gzip / gzip,deflate / ...  → 9/9 全 200
+ *   带齐请求头后仍有约 10% 概率命中 418（上游瞬时风控），
+ *   同一 challenge 可复用重试，故 postDuckChat 对 418 做有限退避重试。
+ *
+ * 本测试锁定：
+ *   1. DEFAULT_HEADERS 始终带 Accept-Encoding；
+ *   2. 所有 CHAT_URL 请求都收敛在 postDuckChat 内（不绕过统一入口）；
+ *   3. 418 + ERR_BN_LIMIT 会重试并最终成功；非该错误不重试；
+ *   4. 首页 x-fe-version 新旧两种 HTML 形态都能解析。
+ */
+import { build } from "esbuild";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+let pass = 0;
+const fails = [];
+const ok = (name, cond, detail = "") => {
+  if (cond) pass++;
+  else fails.push(`${name}${detail ? "\n      " + detail : ""}`);
+};
+
+const src = readFileSync(join(root, "src", "duckai.ts"), "utf8");
+
+/* ---------- 1. 结构断言 ---------- */
+const DEFAULT_HEADERS_BLOCK = src.slice(
+  src.indexOf("const DEFAULT_HEADERS"),
+  src.indexOf("};", src.indexOf("const DEFAULT_HEADERS"))
+);
+ok(
+  "DEFAULT_HEADERS 显式声明 Accept-Encoding",
+  /"Accept-Encoding"\s*:/.test(DEFAULT_HEADERS_BLOCK),
+  "缺少 Accept-Encoding 会让 chat 直接 418 ERR_BN_LIMIT"
+);
+
+const postStart = src.indexOf("async function postDuckChat");
+ok("存在统一的 postDuckChat 入口", postStart > 0);
+
+const chatFetchIdx = [...src.matchAll(/fetchDuckWithRetry\(\s*CHAT_URL/g)].map((m) => m.index ?? -1);
+ok(
+  "所有 CHAT_URL 请求都收敛到 postDuckChat",
+  chatFetchIdx.length === 1 && chatFetchIdx[0] > postStart,
+  `CHAT_URL 直连处 ${chatFetchIdx.length} 个，应只有 postDuckChat 内 1 个`
+);
+
+/* ---------- 2. 行为断言：mock 上游，验证 418 重试 ---------- */
+const out = await build({
+  entryPoints: [join(root, "src", "duckai.ts")],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  write: false,
+  logLevel: "silent",
+});
+const mod = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
+
+/* x-fe-version 解析 */
+ok(
+  "解析新格式（data-version-tag + sha）",
+  mod.parseFeVersion(
+    '<html data-version-tag="serp_20261202_172003_ET" data-version-sha="60927726bede4dc13e658dc3f8d927f610c3677b">'
+  ) === "serp_20261202_172003_ET-60927726bede4dc13e658dc3f8d927f610c3677b"
+);
+ok(
+  "解析旧格式（整串内联）",
+  mod.parseFeVersion("x serp_20260424_180649_ET-0bdc33b2a02ebf8f235def65d887787f694720a1 y") ===
+    "serp_20260424_180649_ET-0bdc33b2a02ebf8f235def65d887787f694720a1"
+);
+ok("无法解析时返回 null", mod.parseFeVersion("<html></html>") === null);
+
+/* 假上游：status 正常发挑战；chat 前 N 次 418 ERR_BN_LIMIT，之后 200 */
+const CHALLENGE_JS = `(async function(){return {server_hashes:['a','b','c'],client_hashes:['ua','x','y'],signals:{},meta:{v:'4',challenge_id:'cid',timestamp:'1',debug:''}};})()`;
+
+function makeMockFetch(chatPlan) {
+  const seen = { status: 0, chat: 0, chatHeaders: [] };
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/duckchat/v1/status")) {
+      seen.status++;
+      return new Response('{"status":"0"}', {
+        status: 200,
+        headers: { "x-vqd-hash-1": Buffer.from(CHALLENGE_JS).toString("base64") },
+      });
+    }
+    if (u.includes("/duckchat/v1/chat")) {
+      const plan = chatPlan[seen.chat] ?? "ok";
+      seen.chat++;
+      seen.chatHeaders.push(init.headers ?? {});
+      if (plan === "ok") {
+        return new Response('data: {"action":"success","type":"content","text":"hi"}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (plan === "bn") {
+        return new Response('{"action":"error","status":418,"type":"ERR_BN_LIMIT","overrideCode":"d0d7"}', {
+          status: 418,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (plan === "refusal") {
+        return new Response('{"action":"error","status":403,"type":"ERR_REFUSAL"}', {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+    }
+    if (u === "https://duck.ai/") {
+      return new Response(
+        '<html data-version-tag="serp_20261202_172003_ET" data-version-sha="60927726bede4dc13e658dc3f8d927f610c3677b">',
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+  return { fetchImpl, seen };
+}
+
+async function runWith(chatPlan) {
+  const { fetchImpl, seen } = makeMockFetch(chatPlan);
+  const orig = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    const res = await mod.handleDuckAiRequest({
+      model: "gpt-5.4-mini",
+      messages: [{ role: "user", content: "say hi" }],
+      stream: false,
+    });
+    const text = await res.text();
+    return { status: res.status, text, seen };
+  } finally {
+    globalThis.fetch = orig;
+  }
+}
+
+/* 首次即成功 */
+{
+  const { status, seen } = await runWith(["ok"]);
+  ok("正常路径返回 200", status === 200, `实际 ${status}`);
+  ok(
+    "chat 请求带 Accept-Encoding",
+    typeof seen.chatHeaders[0]?.["Accept-Encoding"] === "string" &&
+      seen.chatHeaders[0]["Accept-Encoding"].length > 0,
+    `实际 ${JSON.stringify(seen.chatHeaders[0]?.["Accept-Encoding"])}`
+  );
+}
+
+/* 418 ERR_BN_LIMIT 重试后成功 */
+{
+  const { status, seen } = await runWith(["bn", "ok"]);
+  ok("418 ERR_BN_LIMIT 重试后成功", status === 200, `实际 ${status}，chat 次数 ${seen.chat}`);
+  ok("418 确实触发了第二次 chat", seen.chat === 2, `实际 ${seen.chat}`);
+}
+
+/* 连续 418 超过重试上限，最终把 418 透出（不无限重试） */
+{
+  const { status, seen } = await runWith(["bn", "bn", "bn", "bn", "ok"]);
+  ok("418 重试有上限", status === 418, `实际 ${status}`);
+  ok("重试次数受控（≤3 次 chat）", seen.chat <= 3, `实际 ${seen.chat}`);
+}
+
+/* 非 ERR_BN_LIMIT 的 4xx 不重试，直接透出 */
+{
+  const { status, seen } = await runWith(["refusal", "ok"]);
+  ok("非 ERR_BN_LIMIT 不重试", status === 403 && seen.chat === 1, `status=${status} chat=${seen.chat}`);
+}
+
+if (fails.length) {
+  console.error("❌ FAIL:\n" + fails.map((f) => "  - " + f).join("\n"));
+  process.exit(1);
+}
+console.log(`✅ PASS: Duck.ai 对话请求形态 ${pass} 项断言全部通过`);
