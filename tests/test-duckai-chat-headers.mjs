@@ -97,9 +97,32 @@ ok(
 
 const pagesBuild = readFileSync(join(root, "scripts", "build-pages.mjs"), "utf8");
 ok(
-  "Pages 构建内联 QuickJS WASM",
+  "Pages 构建挂上 QuickJS WASM 插件",
   /quickjsWasmInlinePlugin/.test(pagesBuild),
-  "Pages 无法 fetch 本地 wasm 文件，必须内联进 _worker.js"
+  "Pages 里 QuickJS 需要专门的 wasm 交付处理"
+);
+ok(
+  "Pages 构建把 wasm 作为静态资源交付",
+  /QUICKJS_WASM_PATH/.test(pagesBuild) && /QUICKJS_WASM_FILENAME/.test(pagesBuild),
+  "workerd 禁止运行时编译 wasm，只认与 _worker.js 同级交付的预编译模块"
+);
+
+/*
+ * workerd 实测：WebAssembly.compile / instantiate / new Module 全部报
+ * "Wasm code generation disallowed by embedder"，唯一可行路径是静态 import
+ * 一个 .wasm 文件拿到预编译 Module。插件必须走 instantiateWasm 钩子，
+ * 且不能残留 import.meta.url（Pages 里它不是合法绝对 URL）。
+ */
+const pluginSrc = readFileSync(join(root, "scripts", "quickjs-wasm-plugin.mjs"), "utf8");
+ok(
+  "WASM 插件走 instantiateWasm 注入预编译模块",
+  /instantiateWasm/.test(pluginSrc) && /new WebAssembly\.Instance/.test(pluginSrc),
+  "运行时编译被 workerd 禁止，只能用静态 import 的 Module"
+);
+ok(
+  "WASM 插件消除 import.meta.url",
+  /replaceAll\(\s*"import\.meta\.url"/.test(pluginSrc),
+  "Pages 的 _worker.js 里 import.meta.url 非法，new URL() 会抛 Invalid URL string"
 );
 
 const chatFetchIdx = [...src.matchAll(/fetchDuckWithRetry\(\s*CHAT_URL/g)].map((m) => m.index ?? -1);

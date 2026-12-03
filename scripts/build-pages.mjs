@@ -23,7 +23,11 @@ import { mkdirSync, rmSync, readFileSync, cpSync, writeFileSync, existsSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
-import { quickjsWasmInlinePlugin } from "./quickjs-wasm-plugin.mjs";
+import {
+  quickjsWasmInlinePlugin,
+  QUICKJS_WASM_PATH,
+  QUICKJS_WASM_FILENAME,
+} from "./quickjs-wasm-plugin.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "dist-pages");
@@ -83,6 +87,14 @@ await esbuild.build({
 
 const size = readFileSync(join(outDir, "_worker.js")).length;
 console.log(`[build-pages] 编译完成: dist-pages/_worker.js (${(size / 1024).toFixed(1)} KiB)`);
+
+/*
+ * QuickJS 的 WASM 必须与 _worker.js 同级交付：
+ * workerd 禁止运行时编译 wasm，只接受静态 import 的预编译模块，
+ * 而那条 import 由 wrangler 在部署时按相对路径解析。
+ */
+cpSync(QUICKJS_WASM_PATH, join(outDir, QUICKJS_WASM_FILENAME));
+console.log(`[build-pages] QuickJS wasm 已随产物交付: ${QUICKJS_WASM_FILENAME}`);
 
 // 残留检查
 const code = readFileSync(join(outDir, "_worker.js"), "utf8");
