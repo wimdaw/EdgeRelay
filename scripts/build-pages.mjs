@@ -23,6 +23,7 @@ import { mkdirSync, rmSync, readFileSync, cpSync, writeFileSync, existsSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { quickjsWasmInlinePlugin } from "./quickjs-wasm-plugin.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "dist-pages");
@@ -69,7 +70,7 @@ await esbuild.build({
   mainFields: ["module", "main"],
   conditions: ["workerd", "worker", "browser"],
   external: ["node:*", "cloudflare:*", "wreq-js", "@wreq-js/*", "@edgeone/*"],
-  plugins: [aliasPlugin],
+  plugins: [aliasPlugin, quickjsWasmInlinePlugin()],
   define: {
     "process.env.NODE_ENV": '"production"',
   },

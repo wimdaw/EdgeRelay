@@ -332,19 +332,45 @@ function buildHtmlLookup(js: string): Record<string, { html: string; count: numb
 }
 
 /**
- * 在同一个函数作用域里执行 stubs 与挑战脚本，并返回挑战脚本的结果。
+ * 挑战脚本执行：按运行时能力分派。
  *
- * 用 new Function 而不是 node:vm：
- *   - Cloudflare Workers 的 node:vm 是 unenv 空壳，runInContext 直接抛错；
- *   - stubs 自己构造了 document/window/navigator 等伪全局，
- *     不依赖 vm 的 context 隔离就能让挑战脚本跑起来。
- * stubs 与挑战脚本共享同一个作用域，所以挑战脚本能直接读到 __ua / __HTML_LOOKUP 等变量。
+ * - Node / EdgeOne：直接 new Function，零开销；
+ * - Cloudflare Workers / Pages：禁止从字符串生成代码，且 Pages 不接受
+ *   unsafe-eval 兼容标志，只能改用 QuickJS(WASM) 解释器执行。
+ *
+ * 用能力探测而不是环境变量判断，避免部署时漏配导致线上才发现问题。
  */
+function canUseDynamicCode(): boolean {
+  try {
+    // 只在真正会抛错的环境（Workers）里走到 catch；
+    // Node 里这是极廉价的调用，重复执行没有副作用。
+    const probe = new Function("return 1") as () => number;
+    return probe() === 1;
+  } catch {
+    return false;
+  }
+}
+
+let dynamicCodeSupport: boolean | null = null;
+
 function runChallengeInScope(stubs: string, challengeJs: string): unknown {
   // 挑战脚本本身是一个 async IIFE，返回 Promise；这里把它作为最后一条表达式求值后返回。
   const body = `"use strict";\n${stubs}\nreturn (\n${challengeJs}\n);`;
   const fn = new Function(body) as () => unknown;
   return fn();
+}
+
+/**
+ * 执行挑战脚本，返回脚本产出的对象。
+ * Workers 环境走 QuickJS，其它环境走原生 new Function。
+ */
+async function executeChallenge(stubs: string, challengeJs: string): Promise<Record<string, unknown>> {
+  if (dynamicCodeSupport === null) dynamicCodeSupport = canUseDynamicCode();
+  if (dynamicCodeSupport) {
+    return (await runChallengeInScope(stubs, challengeJs)) as Record<string, unknown>;
+  }
+  const { runChallengeInQuickJS } = await import("./duckai-quickjs");
+  return await runChallengeInQuickJS(stubs, challengeJs);
 }
 
 export async function solveDuckDuckGoChallenge(challenge: string, userAgent = USER_AGENT): Promise<string> {
@@ -358,7 +384,7 @@ export async function solveDuckDuckGoChallenge(challenge: string, userAgent = US
   );
 
   const startedAt = Date.now();
-  const result = (await runChallengeInScope(stubs, js)) as Record<string, any> | null;
+  const result = (await executeChallenge(stubs, js)) as Record<string, any> | null;
   const elapsedMs = Date.now() - startedAt;
 
   const clientHashes = Array.isArray(result?.client_hashes) ? result!.client_hashes : [];

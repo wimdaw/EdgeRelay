@@ -66,6 +66,42 @@ ok(
   /new Function\(/.test(src) && /runChallengeInScope/.test(src)
 );
 
+/*
+ * Cloudflare Pages 既禁止从字符串生成代码，又不接受 unsafe-eval 兼容标志
+ * （部署会被直接拒绝："No such compatibility flag: unsafe-eval"）。
+ * 因此 Workers 侧必须能自动降级到 QuickJS(WASM) 解释器，
+ * 否则 duckai 渠道在 Pages 上完全不可用。
+ */
+ok(
+  "按运行时能力分派挑战求解",
+  /canUseDynamicCode/.test(src) && /executeChallenge/.test(src),
+  "需要能力探测：Node 走 new Function，Workers 走 QuickJS"
+);
+ok(
+  "Workers 分支降级到 QuickJS",
+  /runChallengeInQuickJS/.test(src) && /duckai-quickjs/.test(src)
+);
+
+const qjsSrc = readFileSync(join(root, "src", "duckai-quickjs.ts"), "utf8");
+ok("QuickJS 求解模块存在", qjsSrc.length > 0);
+ok(
+  "QuickJS 模块驱动微任务队列",
+  /executePendingJobs/.test(qjsSrc),
+  "挑战脚本是 async IIFE，不驱动微任务拿不到结果"
+);
+ok(
+  "QuickJS 模块提供 atob/btoa",
+  /globalThis\.atob/.test(qjsSrc) && /globalThis\.btoa/.test(qjsSrc),
+  "QuickJS 没有内置 atob/btoa，挑战脚本会用到"
+);
+
+const pagesBuild = readFileSync(join(root, "scripts", "build-pages.mjs"), "utf8");
+ok(
+  "Pages 构建内联 QuickJS WASM",
+  /quickjsWasmInlinePlugin/.test(pagesBuild),
+  "Pages 无法 fetch 本地 wasm 文件，必须内联进 _worker.js"
+);
+
 const chatFetchIdx = [...src.matchAll(/fetchDuckWithRetry\(\s*CHAT_URL/g)].map((m) => m.index ?? -1);
 ok(
   "所有 CHAT_URL 请求都收敛到 postDuckChat",
