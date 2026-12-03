@@ -111,8 +111,6 @@ export type PlatformSettings = {
   epayMinAmount?: number;
   epayMaxAmount?: number;
   epayProductName?: string;
-  /* 出站中转（渠道配置了 egressUrl 时使用）；令牌加密存储，后台可改 */
-  egressTokenEnc?: string | null;
 };
 
 /* 审计日志保留天数：最低 30 天，最长 180 天，默认 30 天 */
@@ -161,7 +159,6 @@ export const DEFAULT_SETTINGS: PlatformSettings = {
   epayMinAmount: 1,
   epayMaxAmount: 5000,
   epayProductName: "API 额度充值",
-  egressTokenEnc: null,
 };
 
 export type RateLimits = { rpm: number; tpm: number; concurrency: number };
