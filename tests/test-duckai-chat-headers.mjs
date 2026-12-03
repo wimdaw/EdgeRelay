@@ -51,6 +51,21 @@ ok(
 const postStart = src.indexOf("async function postDuckChat");
 ok("存在统一的 postDuckChat 入口", postStart > 0);
 
+/* Cloudflare Workers 上 node:vm 是 unenv 空壳，依赖它会让 Pages 整条渠道不可用 */
+const codeOnly = src
+  .split("\n")
+  .filter((line) => !/^\s*(\*|\/\/|\/\*)/.test(line))
+  .join("\n");
+ok(
+  "不依赖 node:vm",
+  !/from\s+["']node:vm["']/.test(codeOnly) && !/\brunInContext\s*\(/.test(codeOnly),
+  "node:vm 在 Cloudflare Workers 上只有空实现，runInContext 会直接抛错"
+);
+ok(
+  "挑战脚本走 new Function 执行",
+  /new Function\(/.test(src) && /runChallengeInScope/.test(src)
+);
+
 const chatFetchIdx = [...src.matchAll(/fetchDuckWithRetry\(\s*CHAT_URL/g)].map((m) => m.index ?? -1);
 ok(
   "所有 CHAT_URL 请求都收敛到 postDuckChat",
