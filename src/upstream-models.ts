@@ -10,6 +10,7 @@ import type { Env, ProviderRecord } from "./types";
 import { getProviders, getProviderKeysAll } from "./storage/db";
 import { decryptSecret } from "./crypto";
 import { joinApiPath, normalizeUpstreamModel } from "./providers";
+import { egressFetch, resolveEgress } from "./egress";
 import { filterProviderModels, augmentProviderModels } from "./model-config";
 
 export type UpstreamModelList = {
@@ -207,7 +208,7 @@ async function fetchProviderUpstreamModelsRaw(
     if (activeKey) {
       try {
         const plainKey = await decryptSecret(env, activeKey.encryptedKey);
-        const mRes = await fetch(joinApiPath(prov.baseUrl, "/v1/models"), {
+        const mRes = await egressFetch(resolveEgress(env, prov.egressUrl), joinApiPath(prov.baseUrl, "/v1/models"), {
           headers: { authorization: `Bearer ${plainKey}` },
           signal: AbortSignal.timeout(15000),
         });

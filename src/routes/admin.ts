@@ -454,6 +454,7 @@ adminRouter.post("/actions", async (c) => {
           kind: pr.kind || (pr.slug === "anthropic" ? "anthropic" : "openai_compat"),
           auth_scheme: pr.authScheme || (pr.slug === "anthropic" ? "x-api-key" : "bearer"),
           base_url: pr.baseUrl,
+          egress_url: pr.egressUrl ?? null,
           status: pr.status,
           authorization_ref: pr.authorizationRef ?? null,
           authorization_expires_at: pr.authorizationExpiresAt ?? null,
@@ -488,6 +489,16 @@ adminRouter.post("/actions", async (c) => {
         const id = (p.id as string) || uuid();
 
         const isAnthropic = kind === "anthropic" || p.slug === "anthropic";
+        // 出站中转：未传该字段时保留原值（OAuth 授权等内部路径不会带它），传空串表示改回直连
+        const existingProvider = (await getProviders(env)).find((x) => x.id === id);
+        const rawEgress = p.egressUrl;
+        const egressUrl =
+          rawEgress === undefined
+            ? existingProvider?.egressUrl ?? null
+            : String(rawEgress ?? "").trim() || null;
+        if (egressUrl && !/^https:\/\//i.test(egressUrl)) {
+          throw new ApiError(400, ErrorCode.BAD_REQUEST, "出站中转地址必须是 https 地址");
+        }
         // Web 渠道的 authScheme 不参与上游鉴权（凭据由各渠道自行拼 header），保持 bearer 以免
         // 被当成「免 Key 渠道」而忽略已配置的凭据
         const authScheme = String(p.authScheme ?? (isOAuth ? "oauth" : isAnthropic ? "x-api-key" : isKeyless && !isWebKind ? "none" : "bearer"));
@@ -503,6 +514,7 @@ adminRouter.post("/actions", async (c) => {
           slug: String(p.slug),
           kind,
           baseUrl: String(p.baseUrl),
+          egressUrl,
           authScheme,
           extraHeaders,
           status: (p.status as "active" | "disabled") ?? "active",

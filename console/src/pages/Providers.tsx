@@ -305,7 +305,7 @@ export default function Providers() {
   const [rows, setRows] = useState<Provider[] | null>(null);
   const [tab, setTab] = useState<"direct" | "oauth" | "web" | "subs">("direct");
   const [dlg, setDlg] = useState(false);
-  const [form, setForm] = useState({ id: "", name: "DeepSeek", slug: "deepseek", kind: "openai_compat", url: "https://api.deepseek.com", key: "" });
+  const [form, setForm] = useState({ id: "", name: "DeepSeek", slug: "deepseek", kind: "openai_compat", url: "https://api.deepseek.com", key: "", egress: "" });
   const [saving, setSaving] = useState(false);
   const [keyDlg, setKeyDlg] = useState<Provider | null>(null);
   const [keyVal, setKeyVal] = useState("");
@@ -334,7 +334,7 @@ export default function Providers() {
   useEffect(() => () => stopOAuthPoll(), []);
 
   const openNew = () => {
-    setForm({ id: "", name: "DeepSeek", slug: "deepseek", kind: "openai_compat", url: "https://api.deepseek.com", key: "" });
+    setForm({ id: "", name: "DeepSeek", slug: "deepseek", kind: "openai_compat", url: "https://api.deepseek.com", key: "", egress: "" });
     setDlg(true);
   };
   const openEdit = (p: Provider) => {
@@ -345,6 +345,7 @@ export default function Providers() {
       kind: p.kind || (p.slug === "anthropic" ? "anthropic" : "openai_compat"),
       url: p.base_url,
       key: "",
+      egress: p.egress_url || "",
     });
     setDlg(true);
   };
@@ -371,6 +372,7 @@ export default function Providers() {
         slug: form.slug.trim().toLowerCase(),
         kind: form.kind,
         baseUrl: form.url.trim(),
+        egressUrl: form.egress.trim() || null,
       };
       if (form.id) payload.id = form.id;
       if (form.key.trim()) payload.key = form.key.trim();
@@ -950,6 +952,14 @@ export default function Providers() {
                         <span className="shrink-0 text-muted">端点</span>
                         <code className="truncate text-ink max-w-[140px]" title={p.base_url}>{p.base_url}</code>
                       </div>
+                      {p.egress_url && (
+                        <div className="flex min-w-0 justify-between gap-2">
+                          <span className="shrink-0 text-muted">出站</span>
+                          <code className="truncate text-ink max-w-[140px]" title={p.egress_url}>
+                            {p.egress_url.replace(/^https:\/\//, "")}
+                          </code>
+                        </div>
+                      )}
                       <div className="flex justify-between items-center">
                         <span>密钥</span>
                         <span className="text-ink truncate">
@@ -1291,6 +1301,15 @@ export default function Providers() {
                   value={form.url}
                   onChange={(e) => setForm({ ...form, url: e.target.value })}
                   placeholder={form.kind === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com"}
+                />
+              </Field>
+            </div>
+            <div className="col-span-1 sm:col-span-2">
+              <Field label="出站中转（可选，出口 IP 被上游限流的渠道填这里）">
+                <Input
+                  value={form.egress}
+                  onChange={(e) => setForm({ ...form, egress: e.target.value })}
+                  placeholder="留空 = 直连；示例：https://proxy.own.cloudns.nz"
                 />
               </Field>
             </div>

@@ -45,6 +45,7 @@ import {
   renderVideoWatchPage,
   type VideoTaskRecord,
 } from "../video";
+import { resolveEgress } from "../egress";
 
 export const videoRouter = new Hono<{ Bindings: Env }>();
 
@@ -228,7 +229,7 @@ export async function runVideoCreate(
     for (const route of routes) {
       attempts++;
       const upstreamKey = route.encryptedKey ? await decryptSecret(env, route.encryptedKey) : "";
-      const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel });
+      const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, resolveEgress(env, route.egressUrl));
 
       if (!submit.ok) {
         // 排队已满属于平台侧的全局限制，换账号也没用，且不能计入 Key 健康度
@@ -265,6 +266,7 @@ export async function runVideoCreate(
         providerKeyId: route.providerKeyId,
         providerSlug: route.providerSlug,
         baseUrl: route.baseUrl,
+        egressUrl: route.egressUrl ?? null,
         model: publicModel,
         upstreamModel: route.upstreamModel,
         upstreamTaskId: submit.taskId || "",
@@ -311,6 +313,7 @@ export async function runVideoCreate(
           providerKeyId: first?.providerKeyId ?? "",
           providerSlug: first?.providerSlug ?? "",
           baseUrl: first?.baseUrl ?? "",
+          egressUrl: first?.egressUrl ?? null,
           model: publicModel,
           upstreamModel: first?.upstreamModel ?? publicModel,
           upstreamTaskId: "",
@@ -354,7 +357,7 @@ export async function runVideoCreate(
         await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
         const upstreamKey = await keyOf(env, record);
         if (!upstreamKey) break;
-        const poll = await pollAgnesVideo(record.baseUrl, upstreamKey, record.upstreamTaskId, record.upstreamModel);
+        const poll = await pollAgnesVideo(record.baseUrl, upstreamKey, record.upstreamTaskId, record.upstreamModel, resolveEgress(env, record.egressUrl));
         if (poll.ok) {
           record.status = poll.status;
           record.progress = poll.progress;
@@ -651,7 +654,7 @@ export async function retryQueuedVideoTask(env: Env, rec: VideoTaskRecord): Prom
 
   for (const route of candidates.slice(0, MAX_VIDEO_ROUTES)) {
     const upstreamKey = route.encryptedKey ? await decryptSecret(env, route.encryptedKey) : "";
-    const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel });
+    const submit = await submitAgnesVideo(route.baseUrl, upstreamKey, { ...body, model: route.upstreamModel }, resolveEgress(env, route.egressUrl));
 
     if (!submit.ok) {
       if (isQueueFullError(submit.code, submit.error)) {
@@ -670,6 +673,7 @@ export async function retryQueuedVideoTask(env: Env, rec: VideoTaskRecord): Prom
     rec.providerKeyId = route.providerKeyId;
     rec.providerSlug = route.providerSlug;
     rec.baseUrl = route.baseUrl;
+    rec.egressUrl = route.egressUrl ?? null;
     rec.upstreamModel = route.upstreamModel;
     rec.upstreamTaskId = submit.taskId || "";
     rec.status = submit.status || "queued";

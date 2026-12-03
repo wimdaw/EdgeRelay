@@ -11,6 +11,7 @@
  *  - 与 ai-gateway-edgeone 的 video-proxy 保持同一套字段口径（task_id / metadata.url）
  */
 import type { Env, UpstreamRoute } from "./types";
+import { egressFetch, resolveEgress, type Egress } from "./egress";
 import { getKV } from "./storage/blob-store";
 import { decryptSecret } from "./crypto";
 import { getProviderKeysAll } from "./storage/db";
@@ -29,6 +30,8 @@ export type VideoTaskRecord = {
   providerKeyId: string;
   providerSlug: string;
   baseUrl: string;
+  /** 出站中转地址（空 = 直连）；轮询时复用提交时的配置 */
+  egressUrl?: string | null;
   /** 对外模型名（客户端传入的 model） */
   model: string;
   /** 上游模型名（可能是 agnes-video-2.5 等） */
@@ -205,7 +208,8 @@ export function buildAgnesVideoBody(body: Record<string, any>): Record<string, a
 export async function submitAgnesVideo(
   baseUrl: string,
   apiKey: string,
-  body: Record<string, any>
+  body: Record<string, any>,
+  egress: Egress = null
 ): Promise<{
   ok: boolean;
   httpStatus: number;
@@ -219,7 +223,7 @@ export async function submitAgnesVideo(
 }> {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   try {
-    const resp = await fetch(`${cleanBase}/videos`, {
+    const resp = await egressFetch(egress, `${cleanBase}/videos`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(buildAgnesVideoBody(body)),
@@ -286,7 +290,8 @@ export async function pollAgnesVideo(
   baseUrl: string,
   apiKey: string,
   videoId: string,
-  modelName?: string
+  modelName?: string,
+  egress: Egress = null
 ): Promise<{ ok: boolean; httpStatus: number; status: VideoTaskStatus; progress: number; url?: string; error?: string; raw?: any }> {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   const query = new URLSearchParams({ video_id: videoId });
@@ -298,7 +303,7 @@ export async function pollAgnesVideo(
 
   for (const url of urls) {
     try {
-      const resp = await fetch(url, {
+      const resp = await egressFetch(egress, url, {
         headers: { authorization: `Bearer ${apiKey}` },
         signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
       });
@@ -611,7 +616,7 @@ export async function refreshVideoTask(env: Env, rec: VideoTaskRecord): Promise<
   if (isWaitingSlot(rec)) return rec;
   const upstreamKey = await videoTaskKey(env, rec);
   if (!upstreamKey) return rec;
-  const poll = await pollAgnesVideo(rec.baseUrl, upstreamKey, rec.upstreamTaskId, rec.upstreamModel);
+  const poll = await pollAgnesVideo(rec.baseUrl, upstreamKey, rec.upstreamTaskId, rec.upstreamModel, resolveEgress(env, rec.egressUrl));
   if (poll.ok) {
     rec.status = poll.status;
     rec.progress = poll.progress;
