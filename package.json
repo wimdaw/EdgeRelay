@@ -1,0 +1,7 @@
+{
+  "name": "relay-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "EdgeOne 出站中转：HTTP 层转发，兼容 OpenAI / Anthropic / Gemini 协议路径"
+}
