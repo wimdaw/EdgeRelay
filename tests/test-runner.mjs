@@ -525,7 +525,7 @@ let apiKeyId = "";
   assert(exportRes.status === 200, "导出全站备份 HTTP 200");
   assert((exportRes.headers.get("content-disposition") || "").includes("edgerelay-backup-"), "导出响应带备份文件名");
   const backup = await exportRes.json();
-  assert(backup.format === "edgerelay-backup" && backup.version === 1, "备份格式标识正确");
+  assert(backup.format === "edgerelay-backup" && backup.version === 2, "备份格式标识正确");
   assert(Array.isArray(backup.entries) && backup.entries.length > 0, "备份包含业务数据条目");
   assert(!backup.entries.some((entry) => entry.key.startsWith("session:")), "备份不包含登录会话");
   assert(!backup.entries.some((entry) => entry.key.startsWith("backup:")), "备份不包含站内快照自身");

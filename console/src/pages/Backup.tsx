@@ -96,7 +96,7 @@ export default function Backup() {
         throw new Error("备份文件不是合法 JSON");
       }
       const backup = data as { format?: string; version?: number; entries?: unknown[] };
-      if (backup?.format !== "edgerelay-backup" || backup.version !== 1 || !Array.isArray(backup.entries)) {
+      if (backup?.format !== "edgerelay-backup" || ![1, 2].includes(backup.version ?? 0) || !Array.isArray(backup.entries)) {
         throw new Error("不是有效的 EdgeRelay 备份文件");
       }
       const ok = await confirm(`确认用「${file.name}」覆盖当前全部数据？其他设备会被退出登录。`);

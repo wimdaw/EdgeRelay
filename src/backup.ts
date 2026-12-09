@@ -13,13 +13,14 @@ import { getSession, getUserById, invalidateStorageCaches } from "./storage/db";
 import { ApiError, ErrorCode } from "./errors";
 
 export const BACKUP_FORMAT = "edgerelay-backup";
-export const BACKUP_VERSION = 1;
+export const BACKUP_VERSION = 2;
 
 const SNAPSHOT_INDEX_KEY = "backup:index";
 const SNAPSHOT_PREFIX = "backup:snapshot:";
 const SNAPSHOT_LIMIT = 10;
 
-const EXCLUDED_PREFIXES = ["session:", "backup:", "kv/"];
+const EXCLUDED_PREFIXES = ["session:", "backup:", "nonce:", "rl:", "pg:rl:"];
+const businessKV = (key: string) => ["epay:order:", "video:task:"].some(p => key.startsWith("kv/" + encodeURIComponent(p)));
 
 export type BackupEntry = { key: string; value: unknown; raw?: true };
 
@@ -43,7 +44,7 @@ export type BackupSnapshotMeta = {
 export type ImportResult = { entries: number; counts: Record<string, number> };
 
 function isExcluded(key: string): boolean {
-  return EXCLUDED_PREFIXES.some((prefix) => key.startsWith(prefix));
+  return EXCLUDED_PREFIXES.some((prefix) => key.startsWith(prefix)) || (key.startsWith("kv/") && !businessKV(key));
 }
 
 /** 小并发池：Blob 没有批量读写接口，串行会非常慢，并发太高又容易触发限流 */
@@ -104,7 +105,7 @@ function countEntries(entries: BackupEntry[]): Record<string, number> {
     else if (key === "providers:all" || key.startsWith("provider_keys:")) bump("providers");
     else if (key === "models:all" || key === "pricing:all") bump("models");
     else if (key.startsWith("usage:")) bump("usage");
-    else if (key.startsWith("balance:") || key.startsWith("ledger:")) bump("billing");
+    else if (key.startsWith("balance:") || key.startsWith("ledger:") || key.startsWith("wallet:v2:")) bump("billing");
     else if (key === "audit:chain") bump("audit");
     else if (key.startsWith("avatar:")) bump("avatars");
     else if (key === "settings:platform") bump("settings");
@@ -136,7 +137,7 @@ export async function restoreBackupData(
   data: BackupFile,
   options: { currentUserId?: string; currentSessionId?: string } = {}
 ): Promise<ImportResult> {
-  if (!data || data.format !== BACKUP_FORMAT || Number(data.version) !== BACKUP_VERSION || !Array.isArray(data.entries)) {
+  if (!data || data.format !== BACKUP_FORMAT || ![1, BACKUP_VERSION].includes(Number(data.version)) || !Array.isArray(data.entries)) {
     throw new ApiError(400, ErrorCode.BAD_REQUEST, "不是有效的 EdgeRelay 备份文件");
   }
 
@@ -156,10 +157,11 @@ export async function restoreBackupData(
 
   // 1. 清空全部业务数据（保留 backup: 前缀的站内快照）
   const existingKeys = await listAllKeys(store);
+  if (Number(data.version) === 1 && existingKeys.some(businessKV)) throw new ApiError(409, ErrorCode.BAD_REQUEST, "旧版备份不含业务 KV，拒绝覆盖现有订单或视频任务");
   await mapLimit(
     existingKeys.filter((key) => !key.startsWith("backup:")),
     10,
-    (key) => withRetry(() => store.delete(key)).catch(() => undefined)
+    (key) => withRetry(() => store.delete(key))
   );
 
   // 2. 写入备份数据
