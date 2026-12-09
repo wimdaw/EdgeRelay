@@ -1,11 +1,13 @@
+import { requireSecret } from "../secrets";
 /**
  * 用户认证与会话路由 /api/auth/*
  * 支持：邮箱密码注册/登录、SMTP 邮件验证码注册/免密登录、密码重置
  */
 import { Hono } from "hono";
+import { randomInt } from "node:crypto";
 import type { Env, HandlerCtx, UserRecord } from "../types";
 import { ApiError, ErrorCode, errorResponse } from "../errors";
-import { uuid, hashPassword, verifyPassword, decryptSecret } from "../crypto";
+import { timingSafeEqualHex, sha256Hex, uuid, hashPassword, verifyPassword, decryptSecret } from "../crypto";
 import { getSettings, assertTosAccepted, json } from "../settings";
 import { audit } from "../audit";
 import { clientIp, sessionCookie, clearCookie, requireUser, requireRole } from "../auth";
@@ -17,7 +19,7 @@ import {
   createSession,
   deleteSession,
   getOrCreateBalance,
-  hasAnyUser,
+  hasAnyUser, listAllUsers,
 } from "../storage/db";
 import { topup } from "../billing";
 import { sendMail } from "../smtp";
@@ -26,7 +28,17 @@ import { getKV } from "../storage/blob-store";
 import { checkCode, putCode, CODE_ERROR_MESSAGE } from "../email-code";
 import { isEmailVerificationRequired } from "../auth-policy";
 
+import { siteOAuth } from "./site-oauth";
 export const authRouter = new Hono<{ Bindings: Env }>();
+authRouter.route("/oauth",siteOAuth);
+
+async function ensureSignupRewards(c: HandlerCtx, user: UserRecord) {
+  const rewards = user.signupRewards;
+  if (!rewards || rewards.paid) return;
+  if (rewards.self > 0) await topup(c,"user:"+user.id,rewards.self,"新人注册奖励","registration:"+user.id);
+  if (user.invitedBy && rewards.inviter > 0) await topup(c,"user:"+user.invitedBy,rewards.inviter,"邀请奖励","invite:"+user.id);
+  await updateUser(c.env,user.id,{ signupRewards:{...rewards,paid:true} });
+}
 
 /** 注册与验证码发送 */
 authRouter.post("/register", async (c) => {
@@ -41,6 +53,7 @@ authRouter.post("/register", async (c) => {
       password?: string;
       code?: string;
       inviteCode?: string;
+      bootstrapToken?: string;
       tosAccepted?: boolean;
       privacyAccepted?: boolean;
     }>();
@@ -63,7 +76,7 @@ authRouter.post("/register", async (c) => {
         throw new ApiError(429, ErrorCode.RATE_LIMITED, "发送过于频繁，请 1 分钟后再试");
       }
 
-      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const code = String(randomInt(100000, 1000000));
       const password = await decryptSecret(env, settings.smtpPassEnc!);
 
       try {
@@ -114,10 +127,13 @@ authRouter.post("/register", async (c) => {
 
     // 注册邮箱验证：由后台开关显式控制，**不再根据 smtpReady 隐式决定**。
     // 历史配置里没有该字段时按「开启」处理（undefined → 强制验证），避免升级后静默失效。
-    if (isEmailVerificationRequired(settings)) {
-      // 首位管理员自举：此时系统内还没有任何用户，也就没人能配置 SMTP，必须放行一次
-      const bootstrapping = !(await hasAnyUser(env));
-      if (!bootstrapping) {
+    const bootstrapping = !(await hasAnyUser(env));
+    if (bootstrapping) {
+      if (!env.ADMIN_BOOTSTRAP_TOKEN) throw new ApiError(503, ErrorCode.COMPLIANCE_REQUIRED, "请先在部署环境配置 ADMIN_BOOTSTRAP_TOKEN");
+      if (!(await timingSafeEqualHex(await sha256Hex(String(body.bootstrapToken || "")), await sha256Hex(env.ADMIN_BOOTSTRAP_TOKEN))))
+        throw new ApiError(403, ErrorCode.FORBIDDEN, "初始化凭据无效");
+    } else if (isEmailVerificationRequired(settings)) {
+      {
         if (!smtpReady) {
           throw new ApiError(
             503,
@@ -147,13 +163,17 @@ authRouter.post("/register", async (c) => {
       updatedAt: now,
     };
 
-    newUser.inviteCode = id.slice(0, 8).toUpperCase();
-    await createUser(env, newUser);
-
-    const regReward = settings.inviteRegisterReward ?? 0;
-    if (regReward > 0) {
-      await topup(hCtx, `user:${id}`, regReward, "新人注册奖励");
+    newUser.inviteCode = id.replace(/-/g, "").slice(0,12).toUpperCase();
+    if (!bootstrapping && isEmailVerificationRequired(settings)) newUser.emailVerifiedAt = now;
+    if (body.inviteCode?.trim()) {
+      const code = body.inviteCode.trim().toUpperCase();
+      const inviter = (await listAllUsers(env)).find(u => u.status === "active" && (u.inviteCode || u.id.slice(0,8)).toUpperCase() === code);
+      if (!inviter) throw new ApiError(400,ErrorCode.BAD_REQUEST,"邀请码无效");
+      newUser.invitedBy = inviter.id;
     }
+    newUser.signupRewards = { self: Math.max(0,Number(settings.inviteRegisterReward)||0), inviter: newUser.invitedBy ? Math.max(0,Number(settings.inviteRewardAmount)||0) : 0 };
+    await createUser(env, newUser, bootstrapping);
+    await ensureSignupRewards(hCtx, newUser);
 
     const sid = uuid();
     const maxAge = settings.persistentSession ? 315360000 : 604800;
@@ -175,7 +195,7 @@ authRouter.post("/register", async (c) => {
       meta: { email: emailNorm, role: newUser.role },
     });
 
-    const secret = String(env.SESSION_SECRET || "edgerelay-default-session-secret-32b");
+    const secret = requireSecret(env, "SESSION_SECRET");
     const resp = json({ id, email: newUser.email }, 201);
     return await sessionCookie(resp, secret, sid, maxAge);
   } catch (err) {
@@ -214,7 +234,7 @@ authRouter.post("/login", async (c) => {
         throw new ApiError(429, ErrorCode.RATE_LIMITED, "发送过于频繁，请 1 分钟后再试");
       }
 
-      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const code = String(randomInt(100000, 1000000));
       const password = await decryptSecret(env, settings.smtpPassEnc!);
 
       try {
@@ -272,6 +292,8 @@ authRouter.post("/login", async (c) => {
       throw new ApiError(400, ErrorCode.BAD_REQUEST, "请输入密码或验证码");
     }
 
+    if (body.code && !user.emailVerifiedAt) await updateUser(env,user.id,{ emailVerifiedAt:Math.floor(Date.now()/1000) });
+    await ensureSignupRewards(hCtx,user);
     const sid = uuid();
     const now = Math.floor(Date.now() / 1000);
     const maxAge = settings.persistentSession ? 315360000 : 604800;
@@ -294,7 +316,7 @@ authRouter.post("/login", async (c) => {
       meta: { email: user.email, via: body.code ? "code" : "password" },
     });
 
-    const secret = String(env.SESSION_SECRET || "edgerelay-default-session-secret-32b");
+    const secret = requireSecret(env, "SESSION_SECRET");
     const resp = json({ id: user.id, email: user.email });
     return await sessionCookie(resp, secret, sid, maxAge);
   } catch (err) {
@@ -349,7 +371,7 @@ authRouter.post("/stepup", async (c) => {
   const hCtx: HandlerCtx = { env: c.env, req: c.req as any };
   try {
     const u = await requireUser(hCtx);
-    requireRole(u, ["superadmin"]);
+    requireRole(u, ["superadmin", "admin"]);
     const body = await c.req.json<{ password?: string }>();
     if (!body.password) {
       throw new ApiError(400, ErrorCode.BAD_REQUEST, "请输入当前密码完成二次验证");
@@ -408,7 +430,7 @@ authRouter.post("/reset", async (c) => {
         throw new ApiError(429, ErrorCode.RATE_LIMITED, "发送过于频繁，请 1 分钟后再试");
       }
 
-      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const code = String(randomInt(100000, 1000000));
       const password = await decryptSecret(env, settings.smtpPassEnc!);
 
       try {

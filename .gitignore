@@ -9,5 +9,6 @@ wrangler.json
 void.lock.json
 shots/
 .void-wrangler.jsonc
-*.log
-.env*
+*.log$1.env*
+!.env.example
+/.edgeone/cloud-functions/

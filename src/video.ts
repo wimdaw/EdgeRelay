@@ -1,3 +1,4 @@
+import { requireSecret } from "./secrets";
 /**
  * 视频生成适配层（agnes 异步任务模式）
  *
@@ -464,7 +465,7 @@ function tokenEncoder(): TextEncoder {
 }
 
 async function hmacHex(env: Env, payload: string): Promise<string> {
-  const secret = String((env as any).SESSION_SECRET || "edgerelay-default-session-secret-32b");
+  const secret = requireSecret(env, "SESSION_SECRET");
   const key = await crypto.subtle.importKey(
     "raw",
     tokenEncoder().encode(secret),

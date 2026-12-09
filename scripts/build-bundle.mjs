@@ -45,13 +45,9 @@ console.log(`[build-bundle] 编译完成！产物路径: cloud-functions/[[defau
 // 1. 同步静态资产到 dist/，兼容 EdgeOne 控制台默认的 dist 输出目录
 // 根 index.html 必须排除：否则 EdgeOne 的 filesystem 规则会优先命中静态文件，
 // 绕过函数里的动态 SEO 渲染，导致首页先闪一下默认站点名再被前端改写。
-try {
-  cpSync(publicDir, distDir, { recursive: true });
-  rmSync(join(distDir, "index.html"), { force: true });
-  console.log(`[build-bundle] 已同步静态资产至 dist/ 目录（根 index.html 交给函数动态渲染）`);
-} catch (e) {
-  // ignore
-}
+cpSync(publicDir, distDir, { recursive: true });
+rmSync(join(distDir, "index.html"), { force: true });
+console.log("[build-bundle] 已同步静态资产至 dist/ 目录（根 index.html 交给函数动态渲染）");
 
 // 2. 关键：强制生成 .edgeone/routes.json，在 conf 块中写入 ap-tokyo 与 maxDuration: 120
 // 这是 EdgeOne 底层部署器解析节点调度与超时策略的最高优先级来源

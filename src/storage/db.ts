@@ -7,7 +7,7 @@
  *  - 所有写入必须在请求生命周期内 await 完成，绝不能依赖后台定时器
  *  - settings/providers/models/pricing 合并为单键 config:all，一次读取替代四次
  */
-import { getBlobStore } from "./blob-store";
+import { createOnce, getBlobStore } from "./blob-store";
 export { getBlobStore };
 import { TtlCache, mapLimit } from "./cache";
 import {
@@ -32,6 +32,10 @@ import {
   type ContentFlagRecord,
   type AppealRecord,
 } from "../types";
+import { recordUserSummary } from "./user-summary";
+import { current, append } from "./journal";
+import { getOrCreateBalance } from "./wallet";
+export { changeWallet, getOrCreateBalance, getLedgerEntries } from "./wallet";
 import { sha256Hex, uuid } from "../crypto";
 import { ApiError, ErrorCode } from "../errors";
 
@@ -61,7 +65,6 @@ export function invalidateStorageCaches(): void {
   announcementCache.clear();
   apiKeyIdIndex.clear();
   apiKeyDirty.clear();
-  balanceCache.clear();
   auditChainCache = null;
 }
 
@@ -148,6 +151,7 @@ export async function getSettings(env?: any): Promise<PlatformSettings> {
 export async function updateSettings(env: any, patch: Partial<PlatformSettings>): Promise<PlatformSettings> {
   const cur = await getSettings(env);
   const updated: PlatformSettings = { ...cur, ...patch };
+  for (const key of ["password", "adminPassword", "smtpPassword", "refreshToken", "clientSecret", "action"]) delete (updated as Record<string, unknown>)[key];
   updated.auditLogRetentionDays = clampAuditRetentionDays(updated.auditLogRetentionDays);
   await saveConfigSnapshot(env, { settings: updated });
   return updated;
@@ -314,18 +318,25 @@ export async function hasAnyUser(env: any): Promise<boolean> {
   return Array.isArray(idx) && idx.length > 0;
 }
 
-export async function createUser(env: any, user: UserRecord): Promise<UserRecord> {
+export async function createUser(env: any, user: UserRecord, bootstrap = false): Promise<UserRecord> {
   const store = getBlobStore(env);
   const norm = user.email.trim().toLowerCase();
 
   // 检查是否已有用户（如果没有用户，第一位注册者自动赋予 superadmin 角色）
   const allUsersIdx = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
-  if (allUsersIdx.length === 0) {
+  if (!allUsersIdx.length) {
+    if (!bootstrap) throw new ApiError(403, ErrorCode.FORBIDDEN, "请先完成站点初始化");
+    // 同一邮箱可在中断后重新完成初始化，两个不同邮箱不能同时成为首位管理员。
+    const claimed = await createOnce(store, "bootstrap:owner", { email: norm });
+    if (!claimed && (await store.get("bootstrap:owner", {type:"json",consistency:"strong"}))?.email !== norm)
+      throw new ApiError(409, ErrorCode.FORBIDDEN, "站点初始化进行中");
     user.role = "superadmin";
   }
-
-  await store.setJSON(`user:${user.id}`, user);
-  await store.setJSON(`idx:user:email:${encodeURIComponent(norm)}`, { userId: user.id });
+  if (!(await createOnce(store, "user:" + user.id, user))) throw new ApiError(409, ErrorCode.BAD_REQUEST, "账号已存在");
+  if (!(await createOnce(store, "idx:user:email:" + encodeURIComponent(norm), { userId: user.id }))) {
+    await store.delete("user:" + user.id);
+    throw new ApiError(409, ErrorCode.BAD_REQUEST, "该邮箱已注册");
+  }
 
   allUsersIdx.unshift(user.id);
   await store.setJSON("idx:users:all", allUsersIdx);
@@ -446,21 +457,20 @@ export async function deleteSession(env: any, id: string): Promise<void> {
 // ==========================================
 
 export async function getApiKeyByHash(env: any, keyHash: string): Promise<ApiKeyRecord | null> {
-  const row = await apiKeyCache.get(keyHash, async () => {
-    const store = getBlobStore(env);
-    return await store.get(`key:${keyHash}`, { type: "json", consistency: "strong" });
-  });
-  if (row?.id) apiKeyIdIndex.set(row.id, row.keyHash);
-  return row;
+  const store = getBlobStore(env);
+  const opts = { type:"json", consistency:"strong" } as const;
+  const [row, last, extra] = await Promise.all([
+    store.get("key:" + keyHash, opts), store.get("key:last:" + keyHash, opts),
+    current(store, "key:spent:" + keyHash, async () => 0),
+  ]);
+  if (!row) return null;
+  apiKeyIdIndex.set(row.id, keyHash);
+  return { ...row, lastUsedAt: Math.max(row.lastUsedAt || 0, last || 0) || null, spentUsd: (row.spentUsd || 0) + extra.value };
 }
 
 export async function getApiKeyById(env: any, keyId: string): Promise<ApiKeyRecord | null> {
   const hash = apiKeyIdIndex.get(keyId);
-  if (hash) {
-    const cached = apiKeyCache.peek(hash);
-    if (cached) return cached;
-    return await getApiKeyByHash(env, hash);
-  }
+  if (hash) return getApiKeyByHash(env, hash);
   const all = await listAllApiKeys(env);
   const found = all.find((k) => k.id === keyId) || null;
   if (found) apiKeyIdIndex.set(found.id, found.keyHash);
@@ -502,7 +512,7 @@ export async function listAllApiKeys(env: any): Promise<ApiKeyRecord[]> {
 
 export async function updateApiKey(env: any, keyHash: string, updates: Partial<ApiKeyRecord>): Promise<ApiKeyRecord | null> {
   const store = getBlobStore(env);
-  const cur = await getApiKeyByHash(env, keyHash);
+  const cur = await store.get("key:" + keyHash, { type:"json", consistency:"strong" });
   if (!cur) return null;
   const updated: ApiKeyRecord = { ...cur, ...updates };
   await store.setJSON(`key:${keyHash}`, updated);
@@ -515,30 +525,25 @@ export async function updateApiKey(env: any, keyHash: string, updates: Partial<A
  * 热路径专用：在请求内内存里更新 Key 的 lastUsedAt / spentUsd，标记为待写。
  * 对话收尾时由 commitApiKeyUsage 随用量一起批量落库（同一轮并行写）。
  */
-const apiKeyDirty = new Set<string>();
+const apiKeyDirty = new Map<string, { last?: number; costs: { id: string; amount: number }[] }>();
 
-export function touchApiKeyUsage(env: any, keyId: string, patch: { lastUsedAt?: number; spentDelta?: number }): void {
+export function touchApiKeyUsage(_env: any, keyId: string, patch: { lastUsedAt?: number; spentDelta?: number; operationId?: string }): void {
   const hash = apiKeyIdIndex.get(keyId);
   if (!hash) return;
-  const rec = apiKeyCache.peek(hash);
-  if (!rec) return;
-  if (patch.lastUsedAt) rec.lastUsedAt = patch.lastUsedAt;
-  if (patch.spentDelta) rec.spentUsd = (rec.spentUsd || 0) + patch.spentDelta;
-  apiKeyDirty.add(hash);
+  const before = apiKeyDirty.get(hash) || { costs: [] };
+  if (patch.lastUsedAt) before.last = Math.max(before.last || 0, patch.lastUsedAt);
+  if (patch.spentDelta) before.costs.push({ id: patch.operationId || uuid(), amount: patch.spentDelta });
+  apiKeyDirty.set(hash, before);
 }
 
-/** 把本请求内变更过的 Key 记录批量落库（必须 await，进程生命周期内完成） */
 export async function commitApiKeyUsage(env: any): Promise<void> {
-  if (apiKeyDirty.size === 0) return;
-  const hashes = Array.from(apiKeyDirty);
+  const pending = Array.from(apiKeyDirty);
   apiKeyDirty.clear();
   const store = getBlobStore(env);
-  await Promise.all(
-    hashes.map(async (hash) => {
-      const rec = apiKeyCache.peek(hash);
-      if (rec) await store.setJSON(`key:${hash}`, { ...rec });
-    })
-  );
+  await Promise.all(pending.map(async ([hash, usage]) => {
+    if (usage.last) await store.setJSON("key:last:" + hash, usage.last);
+    for (const cost of usage.costs) await append(store, "key:spent:" + hash, cost.id, async () => 0, n => n + cost.amount);
+  }));
 }
 
 // ==========================================
@@ -757,86 +762,7 @@ export async function updateProviderKeyStatus(env: any, providerId: string, keyI
 // 6. 钱包与记账 (Balances & Ledger)
 // ==========================================
 
-/** 请求内余额缓存：同一请求内重复读只走一次 I/O；任何变更立即落库 */
-const balanceCache = new Map<string, BalanceRecord>();
-const balanceLoads = new Map<string, Promise<BalanceRecord>>();
-
-export async function getOrCreateBalance(env: any, scope: string): Promise<BalanceRecord> {
-  const cached = balanceCache.get(scope);
-  if (cached) return cached;
-  const pending = balanceLoads.get(scope);
-  if (pending) return pending;
-
-  const load = (async () => {
-    const store = getBlobStore(env);
-    const b = (await store.get(`balance:${scope}`, { type: "json", consistency: "strong" })) as BalanceRecord | null;
-    if (!b) {
-      const initial: BalanceRecord = {
-        id: uuid(),
-        scope,
-        available: 0,
-        frozen: 0,
-        currency: "CNY",
-        updatedAt: Math.floor(Date.now() / 1000),
-      };
-      await store.setJSON(`balance:${scope}`, initial);
-      balanceCache.set(scope, initial);
-      return initial;
-    }
-    balanceCache.set(scope, b);
-    return b;
-  })();
-
-  balanceLoads.set(scope, load);
-  try {
-    return await load;
-  } finally {
-    balanceLoads.delete(scope);
-  }
-}
-
-/** 立即落库（请求内必须 await，保证余额变更在进程生命周期内持久化） */
-export async function updateBalance(env: any, scope: string, balance: BalanceRecord): Promise<void> {
-  balance.updatedAt = Math.floor(Date.now() / 1000);
-  balanceCache.set(scope, balance);
-  await getBlobStore(env).setJSON(`balance:${scope}`, { ...balance });
-}
-
-export async function persistBalanceNow(env: any, scope: string, balance: BalanceRecord): Promise<void> {
-  await updateBalance(env, scope, balance);
-}
-
-/** 批量写入账本：按 scope 分组并发读改写（hold/capture/release 多条一次落盘） */
-export async function appendLedgerEntries(env: any, entries: LedgerEntryRecord[]): Promise<void> {
-  if (!entries.length) return;
-  const store = getBlobStore(env);
-  const byScope = new Map<string, LedgerEntryRecord[]>();
-  for (const entry of entries) {
-    const list = byScope.get(entry.scope) || [];
-    list.push(entry);
-    byScope.set(entry.scope, list);
-  }
-  await Promise.all(
-    Array.from(byScope.entries()).map(async ([scope, list]) => {
-      const key = `ledger:${scope}`;
-      const cur: LedgerEntryRecord[] = (await store.get(key, { type: "json", consistency: "strong" })) || [];
-      const seen = new Set(cur.map((e) => e.id));
-      const fresh = list.filter((e) => !seen.has(e.id));
-      const merged = fresh.reverse().concat(cur).slice(0, 500);
-      await store.setJSON(key, merged);
-    })
-  );
-}
-
-export async function appendLedgerEntry(env: any, entry: LedgerEntryRecord): Promise<void> {
-  await appendLedgerEntries(env, [entry]);
-}
-
-export async function getLedgerEntries(env: any, scope: string, limit = 50): Promise<LedgerEntryRecord[]> {
-  const store = getBlobStore(env);
-  const list: LedgerEntryRecord[] = (await store.get(`ledger:${scope}`, { type: "json", consistency: "strong" })) || [];
-  return list.slice(0, limit);
-}
+// 旧余额和流水是新版钱包的只读期初数据；后续变更见 wallet.ts。
 
 // ==========================================
 // 7. 卡密兑换与管理 (Redeem Codes)
@@ -877,6 +803,14 @@ export async function redeemCodeAtomic(
     throw new ApiError(400, ErrorCode.BAD_REQUEST, "该卡密已作废");
   }
 
+  const { createOnce } = await import("./blob-store");
+  const store = getBlobStore(env), claimKey = "redeem:claim:" + target.id;
+  if (!(await createOnce(store, claimKey, { userId }))) {
+    const prior = await store.get(claimKey, { type:"json", consistency:"strong" });
+    if (prior?.userId !== userId) throw new ApiError(409, ErrorCode.BAD_REQUEST, "卡密已被领取");
+  }
+  const { topup } = await import("../billing");
+  await topup({ env } as any, "user:" + userId, target.amount, "卡密充值 " + target.id, "redeem:" + target.id);
   const now = Math.floor(Date.now() / 1000);
   target.status = "used";
   target.usedByUserId = userId;
@@ -904,15 +838,14 @@ export async function addUsageRecord(
   const store = getBlobStore(env);
   const date = new Date(record.createdAt * 1000).toISOString().slice(0, 10);
 
+  // 先固定旧明细的期初值，再更新仅保留 200 条的展示索引。
+  await recordUserSummary(env, record, date);
   const jobs: Promise<unknown>[] = [
     store.setJSON(`usage:record:${record.requestId}`, record),
     updateDailyUsage(env, store, date, record),
     updateRecentUsage(env, store, record),
     updateUserDailyUsage(env, store, record, date),
   ];
-  if (extra?.apiKeyWrite) {
-    jobs.push(store.setJSON(`key:${extra.apiKeyWrite.keyHash}`, extra.apiKeyWrite.record));
-  }
   await Promise.all(jobs);
 }
 
@@ -1147,7 +1080,8 @@ export async function appendContentFlag(env: any, flag: ContentFlagRecord): Prom
 
 export async function getContentFlags(env: any): Promise<ContentFlagRecord[]> {
   const store = getBlobStore(env);
-  return (await store.get("content_flags:all", { type: "json", consistency: "strong" })) || [];
+  const rows: ContentFlagRecord[] = await store.get("content_flags:all", { type:"json",consistency:"strong" }) || [];
+  return mapLimit(rows,12, async row => ({ ...row, ...await store.get("flag:decision:"+row.id,{type:"json",consistency:"strong"}) }));
 }
 
 export async function appendAppeal(env: any, appeal: AppealRecord): Promise<void> {
@@ -1160,7 +1094,8 @@ export async function appendAppeal(env: any, appeal: AppealRecord): Promise<void
 
 export async function getAppeals(env: any): Promise<AppealRecord[]> {
   const store = getBlobStore(env);
-  return (await store.get("appeals:all", { type: "json", consistency: "strong" })) || [];
+  const rows: AppealRecord[] = await store.get("appeals:all", { type:"json",consistency:"strong" }) || [];
+  return mapLimit(rows,12, async row => ({ ...row, ...await store.get("appeal:decision:"+row.id,{type:"json",consistency:"strong"}) }));
 }
 
 // ==========================================

@@ -87,12 +87,17 @@ export default function Users() {
     if (isNaN(amt) || amt <= 0) return toast("请输入大于 0 的充值金额", "err");
     if (!topupDlg.password.trim()) return toast("请输入管理员密码确认充值操作", "err");
     try {
+      const pending = "relay:transfer:" + me.user.id + ":" + topupDlg.user.id + ":" + amt;
+      const operationId = localStorage.getItem(pending) || crypto.randomUUID();
+      localStorage.setItem(pending,operationId);
       await adminAction("topup", {
+        operationId,
         scope: `user:${topupDlg.user.id}`,
         amount: amt,
         memo: topupDlg.memo.trim() || undefined,
         password: topupDlg.password.trim(),
       });
+      localStorage.removeItem(pending);
       toast(`转账充值成功！已为「${topupDlg.user.email}」充值 ¥${amt.toFixed(2)}${!isSuperadmin ? "（已扣除您等额余额）" : ""}`);
       setTopupDlg({ open: false, user: null, amount: "50", memo: "", password: "" });
       loadUsers();

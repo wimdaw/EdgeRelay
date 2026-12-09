@@ -24,12 +24,13 @@ inviteRouter.get("/me", async (c) => {
       .map((u) => ({
         email: u.email.replace(/(.{2}).+(@.+)/, "$1***$2"),
         nickname: u.nickname ?? null,
+        rewarded: u.signupRewards?.paid ? u.signupRewards.inviter : 0,
         createdAt: u.createdAt,
       }));
 
     const regReward = settings.inviteRegisterReward ?? 0;
     const invReward = settings.inviteRewardAmount ?? 0;
-    const totalReward = invitedList.length * invReward;
+    const totalReward = invitedList.reduce((sum, u) => sum + u.rewarded, 0);
 
     return json({
       inviteCode: full?.inviteCode || user.id.slice(0, 8).toUpperCase(),

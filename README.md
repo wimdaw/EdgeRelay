@@ -16,8 +16,8 @@
    - 彻底脱离 D1 SQLite，数据平铺映射为文档型结构（`settings`, `users`, `keys`, `providers`, `models`, `pricing`, `balances`, `usage`, `audit`）。
    - 强一致性读写，杜绝边缘多节点读写分裂。
    - 首次部署**自动自举 Seed 引导数据**，无需手动执行复杂的 SQL 数据库迁移。
-3. **首位注册用户自动升级为管理员**：
-   - 部署上线后，第一个在界面或接口注册的用户自动赋予 `admin` 权限，免去登录数据库手动修改 role 的麻烦。
+3. **空库管理员初始化**：
+   - 只有提供部署方一次性 `ADMIN_BOOTSTRAP_TOKEN` 的首位注册者可建立 `superadmin`。已有账号时，普通注册不会获得管理权限。
 4. **前端 SPA 静态资产一体化内嵌**：
    - 前端管理控制台（Landing 官网 + 登录注册 + 全部 Dashboard）产物完整内嵌进云函数 Bundle，彻底杜绝 EdgeOne makers 模式下根目录静态文件 404 的问题。
    - 根路径与页面路由访问时自动注入动态 SEO 标题、站点描述与自定义 Logo。
@@ -226,7 +226,7 @@ npm run build:bundle                    # 云函数打包
 | `/v1/videos/generations` | POST | 旧版 one-api 视频端点（默认立即返回；传 `wait` 才同步等待，上限 100s） |
 | `/v1/images/generations` | POST | OpenAI 兼容图片生成（agnes 同步透传，支持 url / b64_json） |
 | `/v1/models` | GET | 对外模型列表（OpenAI 格式） |
-| `/api/auth/register` | POST | 用户注册（首位注册者自动成为 admin） |
+| `/api/auth/register` | POST | 用户注册（仅空库且安装凭据正确时可初始化超级管理员） |
 | `/api/auth/login` | POST | 用户登录（颁发 Session Cookie） |
 | `/api/auth/logout` | POST | 用户登出 |
 | `/api/auth/me` | GET | 当前登录用户与钱包余额 |
@@ -250,3 +250,10 @@ npm run build:bundle                    # 云函数打包
 | `/api/admin/usage/trend`| GET | 用量图表数据走势 |
 | `/api/site` | GET | 动态站点信息与 SEO 配置 |
 | `/*` | GET | SPA 页面与静态资源分发 |
+
+### EdgeOne API Key 请求签名
+只对开启「强制签名」的 Key 生效。时间戳为 Unix 秒（±300 秒）。将时间戳、HTTP 大写方法、原始路径及查询串、UTF-8 原始请求体的 SHA-256 小写十六进制值用换行符连接，用 API Key 明文作密钥计算 HMAC-SHA256 小写十六进制。分别放入 `X-Timestamp` 和 `X-Signature`。同一签名不可重用；操练场请选择非签名 Key。
+
+首次空库安装必须配置一次性的 `ADMIN_BOOTSTRAP_TOKEN`，在注册页填写；已有管理员的站点不需要。生产必须提供原有有效的 `ENCRYPTION_KEY`、`SESSION_SECRET`，Blob 使用平台身份或项目 ID 与密钥变量；不要把密钥写入代码。不能从旧健康接口返回的变量名推断已显式配置绑定。支付与站点 OAuth 使用可信的 `PUBLIC_BASE_URL`（此分支默认生产域），自建实例请设为自己的 HTTPS 源站地址。
+
+EdgeOne 最终打包时须将 `@edgeone/pages-blob` 内嵌进云函数，不要将它列入 `edgeone.json` 的 `cloudFunctions.externalNodeModules`。应用的第一阶段构建保留 SDK import，交给平台构建器识别并绑定身份。升级已有站点时，`GET /relay-storage-ready` 验证可以读取原库；`GET /relay-storage-ready?scope=release` 还会验证显式的独立会话及加密密钥，并用现有密文样本核验 AES 兼容性。二者只返回成败且不写数据；找不到可验证样本时不放行，不要通过重置数据库或更换 AES 密钥绕过检查。

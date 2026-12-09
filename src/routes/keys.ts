@@ -52,6 +52,9 @@ keysRouter.post("/", async (c) => {
       requiresSigning?: boolean;
     }>();
 
+    for (const v of [body.ipWhitelist, body.modelWhitelist]) {
+      if (v != null && (!Array.isArray(v) || !v.every(x => typeof x === "string" && x.trim()))) throw new ApiError(400, ErrorCode.BAD_REQUEST, "白名单格式无效");
+    }
     const { plaintext, prefix, hashPromise } = generateApiKey();
     const keyHash = await hashPromise;
     const now = Math.floor(Date.now() / 1000);

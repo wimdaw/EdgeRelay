@@ -9,7 +9,7 @@ import { ApiError, ErrorCode, errorResponse } from "../errors";
 import { uuid, encryptSecret, decryptSecret, sha256Hex } from "../crypto";
 import { getSettings, updateSettings, json } from "../settings";
 import { audit, verifyAuditChain } from "../audit";
-import { topup } from "../billing";
+import { transferCredit } from "../billing";
 import {
   listAllUsers,
   getUserById,
@@ -51,6 +51,7 @@ import { readKeyHealth } from "../key-health";
 import { mapLimit } from "../storage/cache";
 import { UNIFIED_MODEL_PRIORITY, normalizeModels, planProviderSync } from "../model-config";
 import { fetchProviderUpstreamModels } from "../upstream-models";
+import { editableSettings, adminAuditMeta, visibleAuditMeta } from "../admin-settings";
 import { readEgressTokenEnc, saveEgressToken } from "../egress";
 
 export const adminRouter = new Hono<{ Bindings: Env }>();
@@ -255,7 +256,7 @@ adminRouter.post("/actions", async (c) => {
     } else if (READ_ACTIONS.has(action)) {
       requireRole(user, ["superadmin", "admin", "auditor"]);
     } else {
-      admin = await requireAdminStepUp(hCtx, typeof p.password === "string" ? p.password : undefined);
+      admin = await requireAdminStepUp(hCtx, typeof p.adminPassword === "string" ? p.adminPassword : action !== "set_smtp" && typeof p.password === "string" ? p.password : undefined);
 
       // 网站根级管理配置仅限超级管理员 (superadmin)
       const SUPERADMIN_ONLY_ACTIONS = new Set([
@@ -274,6 +275,8 @@ adminRouter.post("/actions", async (c) => {
         "set_settings",
         "set_smtp",
         "set_egress",
+        "set_oauth",
+        "set_epay",
         "delete_audit_log",
         "clear_audit_logs",
         "upsert_site_logo",
@@ -291,17 +294,7 @@ adminRouter.post("/actions", async (c) => {
     }
 
     // 审计元数据脱敏：禁止把管理员密码等敏感字段写入不可篡改的审计链
-    const REDACT_KEYS = new Set(["password", "apiKey", "key", "keys", "secret", "token", "code"]);
-    const auditMeta: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(p)) {
-      if (REDACT_KEYS.has(k)) {
-        auditMeta[k] = "***redacted***";
-      } else if (typeof v === "string" && v.length > 200) {
-        auditMeta[k] = `${v.slice(0, 200)}…(${v.length} chars)`;
-      } else {
-        auditMeta[k] = v;
-      }
-    }
+    const auditMeta = adminAuditMeta(p);
 
     const done = async (result: unknown, targetType?: string, targetId?: string) => {
       try {
@@ -349,9 +342,6 @@ adminRouter.post("/actions", async (c) => {
         }
         const target = await getUserById(env, String(p.userId));
         if (!target) throw new ApiError(404, ErrorCode.NOT_FOUND, "目标用户不存在");
-        if (target.email.toLowerCase() === "hackerxiaow@gmail.com" && role !== "superadmin") {
-          throw new ApiError(403, ErrorCode.FORBIDDEN, "创始人超级管理员账号不可被降权");
-        }
         // 权限上下继承：只能修改权限等级比自身低的用户
         const actorLvl = ROLE_HIERARCHY[admin.role as UserRole] || 0;
         const targetLvl = ROLE_HIERARCHY[target.role as UserRole] || 0;
@@ -1366,6 +1356,7 @@ adminRouter.post("/actions", async (c) => {
         const amount = Number(p.amount);
         if (!Number.isFinite(amount) || amount === 0) throw new ApiError(400, ErrorCode.BAD_REQUEST, "金额不合法");
 
+        if (!scope.startsWith("user:") || (amount < 0 && admin.role !== "superadmin")) throw new ApiError(403,ErrorCode.FORBIDDEN,"不允许该余额调整");
         let targetUser = null;
         if (scope.startsWith("user:")) {
           const targetUserId = scope.slice(5);
@@ -1380,36 +1371,11 @@ adminRouter.post("/actions", async (c) => {
           }
         }
 
-        // 资金流转：
-        //  · 普通管理员：实打实从自身余额转出（余额为 0 或不足直接拒绝）
-        //  · 超级管理员：作为铸币方，不扣自身余额，仅在 system:mint 账本留下发款流水用于对账
-        if (amount > 0 && admin.id) {
-          const { getOrCreateBalance } = await import("../storage/db");
-          if (admin.role === "superadmin") {
-            await topup(hCtx, "system:mint", -amount, `超级管理员 [${admin.email}] 向 [${targetUser?.email || scope}] 铸币发款`);
-          } else {
-            const actorBal = await getOrCreateBalance(env, `user:${admin.id}`);
-            if (actorBal.available <= 0) {
-              throw new ApiError(
-                402,
-                ErrorCode.INSUFFICIENT_BALANCE,
-                `您的管理员账户当前可用余额为 ¥0.00，无法向下级用户转账加款。请联系超级管理员为您的账户注资！`
-              );
-            }
-            if (actorBal.available < amount) {
-              throw new ApiError(
-                402,
-                ErrorCode.INSUFFICIENT_BALANCE,
-                `您的管理员账户可用余额不足 (当前 ¥${actorBal.available.toFixed(2)})，无法为下级用户充值 ¥${amount.toFixed(2)}`
-              );
-            }
-            await topup(hCtx, `user:${admin.id}`, -amount, `给下级用户 [${targetUser?.email || scope}] 充值转账扣减`);
-          }
-        }
-
-        // 记账加款到目标用户
-        const memo = (p.memo as string) || `由管理员 [${admin.email}] 充值加款到账`;
-        await topup(hCtx, scope, amount, memo);
+        const memo = String(p.memo || "管理员充值").slice(0,200);
+        await transferCredit(hCtx, {
+          id: String(p.operationId || ""), actor: admin.id, from: admin.role === "superadmin" ? "system:mint" : "user:" + admin.id,
+          to: scope, amount, memo,
+        });
 
         // 动态 VIP 规则：普通用户只要余额 > 0 自动晋升为 VIP，归 0 降级为 user
         if (targetUser) {
@@ -1474,11 +1440,18 @@ adminRouter.post("/actions", async (c) => {
       /* ---- 平台设置 ---- */
       case "get_settings": {
         const s = await getSettings(env);
-        return json({ ok: true, settings: s });
+        return json({ ok: true, settings: editableSettings(s) });
       }
       case "set_settings": {
-        const updated = await updateSettings(env, p as Partial<PlatformSettings>);
-        return done({ settings: updated }, "settings", "platform");
+        const updated = await updateSettings(env, editableSettings(p, true));
+        return done({ settings: editableSettings(updated) }, "settings", "platform");
+      }
+      case "upsert_site_logo": {
+        const image = String(p.dataBase64 || "");
+        if (image.length > 400_000 || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(image))
+          throw new ApiError(400, ErrorCode.BAD_REQUEST, "Logo 必须是 300 KB 以内的 PNG");
+        await updateSettings(env, { siteLogoUrl: image });
+        return done(null, "settings", "logo");
       }
       case "get_smtp": {
         const s = await getSettings(env);
@@ -1502,8 +1475,8 @@ adminRouter.post("/actions", async (c) => {
           smtpUsername: String(p.username ?? ""),
           smtpFrom: String(p.from ?? ""),
         };
-        if (p.password) {
-          patch.smtpPassEnc = await encryptSecret(env, String(p.password));
+        if (p.smtpPassword) {
+          patch.smtpPassEnc = await encryptSecret(env, String(p.smtpPassword));
         }
         await updateSettings(env, patch);
         return done(null, "settings", "smtp");
@@ -1666,7 +1639,7 @@ adminRouter.post("/actions", async (c) => {
           action: l.action,
           target_type: l.targetType ?? null,
           target_id: l.targetId ?? null,
-          meta: l.meta ?? null,
+          meta: visibleAuditMeta(l.action, l.meta),
           created_at: l.createdAt,
         }));
         return json({ ok: true, logs: safe });
@@ -1684,13 +1657,30 @@ adminRouter.post("/actions", async (c) => {
         const res = await verifyAuditChain(env);
         return done(res, "audit_chain", "verify");
       }
+      case "resolve_flag":
+      case "resolve_appeal": {
+        requireRole(admin, ["superadmin"]);
+        const isFlag = action === "resolve_flag";
+        const decision = String(p.decision || "");
+        if (!(isFlag ? ["cleared","confirmed"] : ["accepted","rejected"]).includes(decision)) throw new ApiError(400,ErrorCode.BAD_REQUEST,"处理结果无效");
+        const id = String(isFlag ? p.flagId : p.appealId);
+        const records = isFlag ? await getContentFlags(env) : await getAppeals(env);
+        if (!records.some(r => r.id === id)) throw new ApiError(404,ErrorCode.NOT_FOUND,"记录不存在");
+        // 裁决单独写入，不用旧数组覆盖刚到达的申诉/审核条目。
+        const { createOnce } = await import("../storage/blob-store");
+        const result = isFlag ? { status: decision, reviewerId: admin.id, reviewedAt: now, reviewNote: String(p.note || "").slice(0,500) }
+          : { status: decision === "accepted" ? "resolved" : "rejected", resolvedAt: now };
+        if (!(await createOnce(getBlobStore(env),(isFlag?"flag:decision:":"appeal:decision:")+id,result)))
+          throw new ApiError(409,ErrorCode.BAD_REQUEST,"记录已处理");
+        return done(null,isFlag?"flag":"appeal",id);
+      }
       case "flags_queue": {
         const flags = await getContentFlags(env);
-        return json({ ok: true, flags });
+        return json({ ok: true, flags: flags.map(f => ({...f, public_model:f.publicModel, excerpt_hash:f.excerptHash, created_at:f.createdAt})) });
       }
       case "appeals_list": {
         const appeals = await getAppeals(env);
-        return json({ ok: true, appeals });
+        return json({ ok: true, appeals: appeals.map(a => ({...a, target_type:a.targetType, created_at:a.createdAt})) });
       }
 
       default:

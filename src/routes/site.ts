@@ -8,7 +8,7 @@ import { getSettings, json } from "../settings";
 import { requireUser } from "../auth";
 import { ApiError, ErrorCode, errorResponse } from "../errors";
 import { uuid } from "../crypto";
-import { appendAppeal, getAppeals, getAnnouncements } from "../storage/db";
+import { hasAnyUser, appendAppeal, getAppeals, getAnnouncements } from "../storage/db";
 import { epayReady } from "./pay";
 import { isEmailVerificationRequired } from "../auth-policy";
 
@@ -24,6 +24,7 @@ siteRouter.get("/site", async (c) => {
     c.header("Clear-Site-Data", '"cache"');
   }
   const s = await getSettings(c.env);
+  const bootstrapRequired = !(await hasAnyUser(c.env));
   return json({
     siteName: s.siteName ?? "Relay",
     siteDescription: s.siteDescription ?? "部署在 EdgeOne 边缘的 AI API 网关",
@@ -42,7 +43,8 @@ siteRouter.get("/site", async (c) => {
     },
     smtpEnabled: !!s.smtpEnabled,
     // 注册是否强制邮箱验证码：历史配置缺字段时按开启处理，与后端判定保持一致
-    emailVerificationRequired: isEmailVerificationRequired(s),
+    bootstrapRequired,
+    emailVerificationRequired: !bootstrapRequired && isEmailVerificationRequired(s),
     // 在线支付可用性：前端据此决定是否显示「在线充值」入口
     payment: {
       epayEnabled: epayReady(s),

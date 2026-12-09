@@ -35,14 +35,15 @@ function createMemoryStore(): BlobStore {
       const v = map.get(key);
       if (v === undefined) return null;
       if (opts?.type === 'json') {
-        return typeof v === 'string' ? JSON.parse(v) : v;
+        return typeof v === 'string' ? JSON.parse(v) : structuredClone(v);
       }
       return typeof v === 'string' ? v : JSON.stringify(v);
     },
     async set(key: string, val: any) {
       map.set(key, val);
     },
-    async setJSON(key: string, val: any) {
+    async setJSON(key: string, val: any, opts?: { onlyIfNew?: boolean }) {
+      if (opts?.onlyIfNew && map.has(key)) throw Object.assign(new Error("already exists"), { code: "PRECONDITION_FAILED" });
       map.set(key, JSON.parse(JSON.stringify(val)));
     },
     async delete(key: string) {
@@ -74,39 +75,24 @@ export function getBlobStore(env?: any): BlobStore {
 
   const storeName = env?.BLOB_STORE_NAME || 'edgerelay-db';
 
-  // 关键：API Token 模式下必须同时提供 projectId 与 token
-  const projectId =
-    env?.EDGEONE_PROJECT_ID ||
-    env?.PAGES_PROJECT_ID ||
-    (typeof process !== 'undefined' ? (process.env.EDGEONE_PROJECT_ID || process.env.PAGES_PROJECT_ID) : undefined) ||
-    'makers-fdbswhfbvvwm';
+  const projectId = env?.EDGEONE_PROJECT_ID || env?.PAGES_PROJECT_ID || process.env.PAGES_PROJECT_ID;
+  const token = env?.EDGEONE_TOKEN_NEW || env?.EDGEONE_TOKEN || env?.EDGEONE_PAGES_API_TOKEN;
+  if (token && !projectId) throw new Error("Blob Token 模式必须配置项目 ID");
+  // 未显式配置 Token 时由 SDK 读取平台身份；不静默改用非持久存储。
+  cachedBlobStore = token
+    ? edgeoneGetStore({ name: storeName, projectId, token, consistency: "strong" })
+    : edgeoneGetStore(storeName);
+  return cachedBlobStore!;
+}
 
-  const token =
-    env?.EDGEONE_TOKEN_NEW ||
-    env?.EDGEONE_TOKEN ||
-    env?.EDGEONE_PAGES_API_TOKEN ||
-    (typeof process !== 'undefined' ? (process.env.EDGEONE_TOKEN_NEW || process.env.EDGEONE_TOKEN || process.env.EDGEONE_PAGES_API_TOKEN) : undefined) ||
-    'cQ7qRdUvqqCTxZx9OyiY0jsmP+qLQjDRCTR0bCYCH/k=';
-
+export async function createOnce(store: BlobStore, key: string, value: unknown): Promise<boolean> {
   try {
-    if (typeof edgeoneGetStore === 'function') {
-      cachedBlobStore = edgeoneGetStore({
-        name: storeName,
-        consistency: 'strong',
-        projectId,
-        token,
-      });
-      console.log(`[BlobStore] 成功初始化 EdgeOne Blob Store: ${storeName} (ProjectId: ${projectId})`);
-      return cachedBlobStore!;
-    }
-  } catch (err: any) {
-    console.error('[BlobStore] 初始化失败，回退到内存存储:', err?.message);
-    cachedBlobStore = createMemoryStore();
-    return cachedBlobStore;
+    await store.setJSON(key, value, { onlyIfNew: true });
+    return true;
+  } catch (e) {
+    if ((e as { code?: string }).code === "PRECONDITION_FAILED") return false;
+    throw e;
   }
-
-  cachedBlobStore = createMemoryStore();
-  return cachedBlobStore;
 }
 
 /**

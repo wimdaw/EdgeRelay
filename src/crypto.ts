@@ -1,3 +1,4 @@
+import { requireSecret } from "./secrets";
 /**
  * 密码学工具（WebCrypto 标准，EdgeOne / Node 20+ 兼容）
  *  - API Key：明文只在创建响应中出现一次，库中仅存 SHA-256
@@ -91,7 +92,7 @@ function hexToBuf(hex: string): Uint8Array {
 let cachedAes: { secret: string; key: Promise<CryptoKey> } | null = null;
 
 async function aesKey(env: Env): Promise<CryptoKey> {
-  const secret = String(env.ENCRYPTION_KEY || "edgerelay-default-encryption-secret-32b");
+  const secret = requireSecret(env, "ENCRYPTION_KEY");
   if (cachedAes && cachedAes.secret === secret) return cachedAes.key;
   const key = crypto.subtle
     .digest("SHA-256", enc.encode(secret))
@@ -118,8 +119,14 @@ export async function encryptSecret(env: Env, plaintext: string): Promise<string
 /** 上游密钥明文缓存：同一密文只解密一次（热路径每个请求都要构造上游 Header） */
 const plaintextCache = new Map<string, string>();
 const PLAINTEXT_CACHE_MAX = 4096;
+let plaintextCacheSecret: string | undefined;
 
 export async function decryptSecret(env: Env, blob: string): Promise<string> {
+  const secret = requireSecret(env, "ENCRYPTION_KEY");
+  if (plaintextCacheSecret !== secret) {
+    plaintextCache.clear();
+    plaintextCacheSecret = secret;
+  }
   const hit = plaintextCache.get(blob);
   if (hit !== undefined) return hit;
   const [version, ivHex, ctHex] = blob.split(":");
@@ -131,8 +138,10 @@ export async function decryptSecret(env: Env, blob: string): Promise<string> {
     hexToBuf(ctHex) as BufferSource
   );
   const plain = dec.decode(pt);
-  if (plaintextCache.size >= PLAINTEXT_CACHE_MAX) plaintextCache.clear();
-  plaintextCache.set(blob, plain);
+  if (plaintextCacheSecret === secret) {
+    if (plaintextCache.size >= PLAINTEXT_CACHE_MAX) plaintextCache.clear();
+    plaintextCache.set(blob, plain);
+  }
   return plain;
 }
 

@@ -67,11 +67,7 @@ billingRouter.post("/redeem", async (c) => {
     }
 
     const { redeemCodeAtomic, updateUser, getUserById } = await import("../storage/db");
-    const { topup } = await import("../billing");
     const result = await redeemCodeAtomic(c.env, codeStr, user.id, user.email);
-
-    // 1. 记账加款
-    await topup(hCtx, `user:${user.id}`, result.amount, `使用卡密 [${codeStr}] 兑换充值`);
 
     // 2. 余额大于 0 自动晋升为 VIP 账号
     const bal = await getBalance(c.env, `user:${user.id}`);
@@ -87,7 +83,7 @@ billingRouter.post("/redeem", async (c) => {
       action: "billing.redeem",
       targetType: "redeem_code",
       targetId: result.id,
-      meta: { code: codeStr, amount: result.amount, autoVip: result.autoVip, upgraded },
+      meta: { amount: result.amount, autoVip: result.autoVip, upgraded },
     }).catch(() => {});
 
     return json({
