@@ -167,13 +167,13 @@ async function fetchProviderUpstreamModelsRaw(
   }
 
   /* ---- Anthropic 官方协议 ---- */
-  if (slug === "anthropic") {
+  if (provKind === "anthropic" || slug === "anthropic") {
     try {
       const keys = await getProviderKeysAll(env, prov?.id || "anthropic");
       const activeKey = keys.find((k) => k.status === "active");
       if (activeKey) {
         const plainKey = await decryptSecret(env, activeKey.encryptedKey);
-        const res = await fetch("https://api.anthropic.com/v1/models", {
+        const res = await egressFetch(await resolveEgress(env, prov?.egressUrl), joinApiPath(prov?.baseUrl || "https://api.anthropic.com", "/v1/models"), {
           headers: { "x-api-key": plainKey, "anthropic-version": "2023-06-01" },
           signal: AbortSignal.timeout(10000),
         });
