@@ -1040,11 +1040,13 @@ function mergeDaily(date: string, a: DailyUsageSummary, b: DailyUsageSummary): D
 }
 
 async function updateDailyUsage(env: any, store: any, date: string, record: UsageRecord): Promise<void> {
-  const prefix = dailyShardKey(date, shardOf(record.id));
+  // 幂等键用 requestId：同一请求重试会带同一个 requestId，但每次都会生成新的记录 id
+  const op = record.requestId || record.id;
+  const prefix = dailyShardKey(date, shardOf(op));
   await append(
     store,
     prefix,
-    record.id,
+    op,
     async () => emptyDaily(date),
     (prev) => addToDaily(normalizeDaily(date, prev), record)
   );

@@ -108,6 +108,10 @@ try {
   assert.equal(daily.byProvider["fixture-provider"].requests,40);
   await db.addUsageRecord(env,burst[0]);
   assert.equal((await db.getDailyUsage(env,day)).requests,40,"重试同一条记录不得重复累加");
+  // 重试会生成新的记录 id，但 requestId 相同：日汇总与个人汇总都不得重复计数
+  await db.addUsageRecord(env,{...burst[0],id:"retry-with-new-id"});
+  assert.equal((await db.getDailyUsage(env,day)).requests,40,"同一 requestId 换新 id 重试不得重复计数");
+  assert.equal((await getUserSummary(env,uid,day)).requests,40,"个人日汇总同样按 requestId 幂等");
   // 历史覆盖键仍可读，并与新计数合并
   const legacyDay="2025-12-31";
   await store.setJSON("usage:daily:"+legacyDay,{date:legacyDay,requests:7,successRequests:6,promptTokens:1,completionTokens:1,totalCostUsd:1,totalLatencyMs:0,byModel:{old:{requests:7,promptTokens:1,completionTokens:1,costUsd:1}},byProvider:{}});
