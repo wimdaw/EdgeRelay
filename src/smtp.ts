@@ -54,7 +54,7 @@ export async function sendMail(
 
     let socket: tls.TLSSocket;
     try {
-      socket = tls.connect({ host, port, rejectUnauthorized: false }, () => {
+      socket = tls.connect({ host, port, servername: host, rejectUnauthorized: true }, () => {
         // 连接成功，等待 220 握手
       });
     } catch (e: any) {
