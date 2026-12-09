@@ -4,7 +4,7 @@
 import { Hono } from "hono";
 import type { Env, HandlerCtx } from "../types";
 import { listPublicModels } from "../router";
-import { isOpenCode, isClientOnlyModel } from "../opencode";
+import { isRelayProviderActive } from "../opencode";
 import { requireUser } from "../auth";
 import { errorResponse } from "../errors";
 import { json } from "../settings";
@@ -32,10 +32,8 @@ apiModelsRouter.get("/", async (c) => {
     ]);
     const providerMap = new Map(providers.map((p) => [p.id, p]));
 
-    const activeModels = models.filter(m => {
-      const p = providerMap.get(m.providerId);
-      return p?.status === "active" && !(isOpenCode(p.slug, p.kind) && isClientOnlyModel(m.upstreamModel));
-    });
+    const activeProviderIds = new Set(providers.filter(isRelayProviderActive).map((p) => p.id));
+    const activeModels = models.filter((m) => activeProviderIds.has(m.providerId));
 
     const rows = activeModels.map((m) => {
       const pr = providerMap.get(m.providerId);
@@ -58,7 +56,7 @@ apiModelsRouter.get("/", async (c) => {
     });
 
     const safeProviders = providers
-      .filter((p) => p.status === "active")
+      .filter(isRelayProviderActive)
       .map((p) => ({
         id: p.id,
         name: p.name,

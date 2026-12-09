@@ -20,7 +20,6 @@ import { getSettings, json } from "../settings";
 import { getPricing } from "../billing";
 import { getApiKeyById, getModels, getProviders, listUserApiKeys, touchApiKeyUsage } from "../storage/db";
 import { getBlobStore } from "../storage/blob-store";
-import { isOpenCode, isClientOnlyModel } from "../opencode";
 import { uuid } from "../crypto";
 import { runChatPipeline, type ChatBody, type ChatRequestAuth } from "./chat";
 import { runImagesGenerations, type MediaAuthContext } from "./images";
@@ -28,6 +27,7 @@ import { runVideoCreate } from "./video";
 import { loadVideoTask, refreshVideoTask, signVideoToken, toOpenAiVideoObject } from "../video";
 import { handleAzureTtsSpeech, AZURE_TTS_VOICES_GROUPED } from "../azure-tts";
 import { publicOrigin } from "../public-url";
+import { isRelayProviderActive } from "../opencode";
 
 export const playgroundRouter = new Hono<{ Bindings: Env }>();
 
@@ -124,7 +124,7 @@ playgroundRouter.get("/models", async (c) => {
   try {
     const user = await requireUser(hCtx);
     const [models, providers] = await Promise.all([getModels(c.env), getProviders(c.env)]);
-    const activeProviders = new Map(providers.filter((p) => p.status === "active").map((p) => [p.id, p]));
+    const activeProviders = new Map(providers.filter(isRelayProviderActive).map((p) => [p.id, p]));
 
     // embedding/rerank/moderation 等既非对话也非媒体端点，操练场不提供
     const UNSUPPORTED = /(^|[-_/])(embedding|embed|rerank|moderation|whisper|transcription)([-_/]|$)/i;
@@ -133,7 +133,7 @@ playgroundRouter.get("/models", async (c) => {
     for (const m of models) {
       if (m.enabled !== 1) continue;
       const p = activeProviders.get(m.providerId);
-      if (!p || (isOpenCode(p.slug, p.kind) && isClientOnlyModel(m.upstreamModel))) continue;
+      if (!p) continue;
       // 同名模型可存在于多个渠道（如 glm-5.3-flash 分属 nvidia/amd）：按 渠道/模型 规范格式各自保留，
       // 前端展示带渠道前缀即可精确路由，不再跨渠道去重
       const dedupeKey = `${p.slug}/${m.publicName}`;

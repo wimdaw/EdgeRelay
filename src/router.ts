@@ -11,7 +11,7 @@ import { ApiError, ErrorCode } from "./errors";
 import { getModels, getProviders } from "./storage/db";
 import { sortKeysByHealth, type HealthMap } from "./key-health";
 import { normalizeUpstreamModel } from "./providers";
-import { isOpenCode, isClientOnlyModel } from "./opencode";
+import { isOpenCodeFree, isRelayProviderActive, OPENCODE_FREE_NOTICE } from "./opencode";
 
 /** 单渠道每次请求最多参与调度的 Key 数（万级 Key 池只做随机抽样，避免全量洗牌开销） */
 export const MAX_KEY_CANDIDATES = 64;
@@ -44,6 +44,7 @@ function sampleKeys<T>(keys: T[], size: number): T[] {
  * 渠道无可用 Key 且非免 Key 渠道时，该计划会被标记为不可行（由 buildRoutes 丢弃）。
  */
 export async function planModelRoutes(env: any, publicName: string): Promise<RoutePlan[]> {
+  if (publicName.toLowerCase().startsWith("opencode/")) throw new ApiError(404, ErrorCode.MODEL_NOT_FOUND, OPENCODE_FREE_NOTICE);
   const allModels = await getModels(env); // config:all 已缓存，零额外 I/O
   let matched = allModels.filter((m) => m.publicName === publicName && m.enabled === 1);
 
@@ -95,7 +96,7 @@ export async function planModelRoutes(env: any, publicName: string): Promise<Rou
   const plans: RoutePlan[] = [];
   for (const m of matched) {
     const p = providerMap.get(m.providerId) || providerMap.get(m.providerId.replace(/^p_/, "")) || providerMap.get("p_" + m.providerId);
-    if (!p || p.status !== "active") continue;
+    if (!p || !isRelayProviderActive(p)) continue;
     plans.push({ model: m, provider: p });
   }
   return plans;
@@ -105,8 +106,10 @@ export function isKeylessProvider(provider: ProviderRecord): boolean {
   // Web 反代渠道不在这里判定：它们「有凭据用凭据、无凭据走匿名」，由 buildRoutesFromPlan 分开处理。
   // 如果这里按 authScheme === "none" 把它们判成免 Key，带 Cookie 的渠道会拿不到加密 Key，
   // 从而静默退化成匿名请求。
-  if (isWebProvider(provider) || isOpenCode(provider.slug, provider.kind)) return false;
+  if (isWebProvider(provider)) return false;
   return (
+    provider.kind === "opencode" ||
+    provider.slug === "opencode" ||
     provider.kind === "duckai" ||
     provider.slug === "duckai" ||
     provider.kind === "kilo" ||
@@ -148,18 +151,17 @@ export function buildRoutesFromPlan(
 ): UpstreamRoute[] {
   const m = plan.model;
   const p = plan.provider;
-  const openCode = isOpenCode(p.slug, p.kind);
-  if (openCode && isClientOnlyModel(m.upstreamModel)) return [];
+  if (isOpenCodeFree(p)) return [];
   if (isKeylessProvider(p)) {
-    // 免 Key 渠道（如 duckai, kilo）
+    // 免 Key 渠道（如 duckai、kilo）
     return [keylessRoute(m, p)];
   }
 
-  const activeKeys = keys.filter((k) => k.status === "active" && (!openCode || k.encryptedKey));
+  const activeKeys = keys.filter((k) => k.status === "active");
   if (!activeKeys.length) {
     // Web 反代渠道无 Key 时仍要给出路由：geminiweb 等支持匿名访问，
     // 这里直接放行，凭据留空由渠道内部回退到匿名账号。
-    if (!openCode && isWebProvider(p)) return [keylessRoute(m, p)];
+    if (isWebProvider(p)) return [keylessRoute(m, p)];
     return [];
   }
 
@@ -174,7 +176,7 @@ export function buildRoutesFromPlan(
     providerKind: p.kind,
     baseUrl: p.baseUrl,
     egressUrl: p.egressUrl ?? null,
-    authScheme: openCode ? "bearer" : p.authScheme,
+    authScheme: p.authScheme,
     extraHeaders: headers,
     providerKeyId: pk.id,
     encryptedKey: pk.encryptedKey,
@@ -237,13 +239,9 @@ export async function requireRoutes(env: any, publicName: string): Promise<Upstr
 export async function listPublicModels(env: any): Promise<{ id: string; created: number; owned_by: string }[]> {
   const models = await getModels(env);
   const providers = await getProviders(env);
-  const activeProviders = new Set(providers.filter((p) => p.status === "active").map((p) => p.id));
+  const activeProviders = new Set(providers.filter(isRelayProviderActive).map((p) => p.id));
   const providerMap = new Map(providers.map((p) => [p.id, p]));
-  const activeModels = models.filter((m) => {
-    const p = providerMap.get(m.providerId);
-    return m.enabled === 1 && activeProviders.has(m.providerId) &&
-      !(isOpenCode(p?.slug, p?.kind) && isClientOnlyModel(m.upstreamModel));
-  });
+  const activeModels = models.filter((m) => m.enabled === 1 && activeProviders.has(m.providerId));
   const names = new Set<string>();
 
   // 只输出可调用的 id：{渠道slug}/{模型名}

@@ -28,7 +28,7 @@ const PRESETS: Record<string, { name: string; slug: string; kind: string; url: s
   anthropic: { name: "Anthropic", slug: "anthropic", kind: "anthropic", url: "https://api.anthropic.com" },
   google: { name: "Google Gemini", slug: "google", kind: "openai_compat", url: "https://generativelanguage.googleapis.com/v1beta/openai" },
   kilo: { name: "Kilo (免Key)", slug: "kilo", kind: "openai_compat", url: "https://api.kilo.ai/api/gateway" },
-  opencode: { name: "OpenCode Console", slug: "opencode", kind: "opencode", url: "https://opencode.ai/inference/openai/v1" },
+  opencode: { name: "OpenCode (免Key)", slug: "opencode", kind: "openai_compat", url: "https://opencode.ai/zen/v1" },
   duckai: { name: "Duck.ai (免Key)", slug: "duckai", kind: "openai_compat", url: "https://duck.ai" },
   bigmodel: { name: "智谱 GLM (BigModel)", slug: "bigmodel", kind: "openai_compat", url: "https://open.bigmodel.cn/api/paas/v4" },
   // 灵宝 UI 桥接：本地 Windows 服务（ADB + OCR 驱动模拟器），默认只监听 127.0.0.1。
@@ -36,8 +36,7 @@ const PRESETS: Record<string, { name: string; slug: string; kind: string; url: s
   lingbao: { name: "灵宝 UI 桥接", slug: "lingbao", kind: "openai_compat", url: "http://127.0.0.1:20141" },
 };
 
-const isKeylessSlug = (slug?: string) => slug === "duckai" || slug === "kilo";
-const isOpenCode = (p?: { slug?: string; kind?: string | null } | null) => p?.slug?.trim().toLowerCase() === "opencode" || p?.kind === "opencode";
+const isKeylessSlug = (slug?: string) => slug === "opencode" || slug === "duckai" || slug === "kilo";
 const isOAuthKind = (kind?: string | null) => !!kind && kind.startsWith("oauth:");
 const isWebKind = (kind?: string | null) => !!kind && kind.startsWith("web:");
 const isOAuthProvider = (p?: Provider | null) => isOAuthKind(p?.kind);
@@ -318,7 +317,7 @@ export default function Providers() {
   const webSavingRef = useRef(false);
   const oauthBusyRef = useRef(false);
   // 模型导入流程
-  const [importStep, setImportStep] = useState<{ providerId: string; providerName: string; models: string[]; picked: Set<string>; loading: boolean; error?: string; note?: string; manualSelection?: boolean } | null>(null);
+  const [importStep, setImportStep] = useState<{ providerId: string; providerName: string; models: string[]; picked: Set<string>; loading: boolean; error?: string; note?: string } | null>(null);
   const [customModelInput, setCustomModelInput] = useState("");
   // 按上游同步（以上游列表为准：新增/移除 + 名称与优先级规范化）
   const [syncing, setSyncing] = useState(false);
@@ -363,7 +362,8 @@ export default function Providers() {
     if (savingRef.current) return;
     if (!form.name.trim()) return toast("请填写供应商名称", "err");
     if (!form.slug.trim()) return toast("请填写渠道标识符 (Slug)", "err");
-    const isKeyless = isKeylessSlug(form.slug);
+    const openCode = form.slug.trim().toLowerCase() === "opencode";
+    const isKeyless = openCode || isKeylessSlug(form.slug);
     if (!form.id && !form.key.trim() && !isKeyless) return toast("添加供应商必须录入上游密钥", "err");
     savingRef.current = true;
     setSaving(true);
@@ -373,17 +373,17 @@ export default function Providers() {
         slug: form.slug.trim().toLowerCase(),
         kind: form.kind,
         baseUrl: form.url.trim(),
-        egressUrl: isOpenCode(form) ? null : form.egress.trim() || null,
+        egressUrl: form.egress.trim() || null,
       };
       if (form.id) payload.id = form.id;
-      if (form.key.trim()) payload.key = form.key.trim();
+      if (!openCode && form.key.trim()) payload.key = form.key.trim();
       await adminAction("upsert_provider", payload);
       const providerId = form.id || (await adminAction<{ providers: Provider[] }>("list_providers")).providers.find((x) => x.name === form.name)?.id || "";
       toast("供应商已保存");
       setDlg(false); load();
       if (providerId) {
         setImportStep({ providerId, providerName: form.name, models: [], picked: new Set(), loading: true });
-        await pullModels(providerId, form.name, form.url, form.key.trim(), isOpenCode(form));
+        await pullModels(providerId, form.name, openCode ? "" : form.url, openCode ? "" : form.key.trim());
       }
     } catch (e) { toast((e as Error).message, "err"); } finally { savingRef.current = false; setSaving(false); }
   };
@@ -392,13 +392,12 @@ export default function Providers() {
   const keyMemo = useRef<Record<string, string>>({});
 
   /** 浏览器直拉上游 /v1/models（CORS 已开放）；失败回退后端代理 */
-  const pullModels = async (providerId: string, providerName: string, baseUrl: string, key: string, openCode = false) => {
-    if (key && !openCode) keyMemo.current[providerId] = key;
+  const pullModels = async (providerId: string, providerName: string, baseUrl: string, key: string) => {
+    if (key) keyMemo.current[providerId] = key;
     const effectiveKey = key || keyMemo.current[providerId] || "";
     let models: string[] | null = null;
     let note = "";
-    let manualSelection = openCode;
-    if (!openCode && effectiveKey && baseUrl) {
+    if (effectiveKey && baseUrl) {
       try {
         const resp = await fetch(`${baseUrl.replace(/\/+$/, "")}/v1/models`, {
           headers: { authorization: `Bearer ${effectiveKey}` },
@@ -413,16 +412,15 @@ export default function Providers() {
     }
     if (models === null) {
       try {
-        const r = await adminAction<{ models: string[]; note?: string; degraded?: boolean; manualSelection?: boolean }>("list_upstream_models", { providerId });
+        const r = await adminAction<{ models: string[]; note?: string; degraded?: boolean }>("list_upstream_models", { providerId });
         models = r.models;
-        manualSelection ||= r.manualSelection === true;
         if (r.note) note = r.degraded ? `上游模型目录不可用，已回退兜底清单：${r.note}` : r.note;
       } catch (e) {
         setImportStep({ providerId, providerName, models: [], picked: new Set(), loading: false, error: (e as Error).message });
         return;
       }
     }
-    setImportStep({ providerId, providerName, models: models ?? [], picked: new Set(manualSelection ? [] : models ?? []), loading: false, manualSelection, note: note || undefined });
+    setImportStep({ providerId, providerName, models: models ?? [], picked: new Set(models ?? []), loading: false, note: note || undefined });
   };
 
   const openManualAdd = (providerId: string, providerName: string) => {
@@ -435,7 +433,7 @@ export default function Providers() {
     const p = (rows ?? []).find((x) => x.id === providerId);
     // 弹窗内先切到 loading，避免旧列表残留；有本会话内存密钥时优先浏览器直拉，否则自动回退后端
     setImportStep({ providerId, providerName, models: [], picked: new Set(), loading: true });
-    await pullModels(providerId, providerName, p?.base_url ?? "", "", isOpenCode(p));
+    await pullModels(providerId, providerName, p?.slug === "opencode" ? "" : p?.base_url ?? "", "");
   };
 
   const addCustomModel = () => {
@@ -511,7 +509,7 @@ export default function Providers() {
       // 首次录入后自动尝试拉取上游模型列表
       if (!isOAuthProvider(keyDlg) && (!targetP || (targetP.keys && targetP.keys.length <= 1))) {
         setImportStep({ providerId: keyDlg.id, providerName: keyDlg.name, models: [], picked: new Set(), loading: true });
-        await pullModels(keyDlg.id, keyDlg.name, keyDlg.base_url, isWebProvider(keyDlg) ? "" : keyInput, isOpenCode(keyDlg));
+        await pullModels(keyDlg.id, keyDlg.name, keyDlg.base_url, isWebProvider(keyDlg) ? "" : keyInput);
       }
     } catch (e) { toast((e as Error).message, "err"); }
     finally {
@@ -1289,12 +1287,11 @@ export default function Providers() {
                     setForm({
                       ...form,
                       kind: nextKind,
-                      url: nextKind === "anthropic" ? "https://api.anthropic.com" : nextKind === "opencode" ? PRESETS.opencode.url : form.url,
+                      url: nextKind === "anthropic" ? "https://api.anthropic.com" : form.url,
                     });
                   }}
                 >
-                  <option value="openai_compat">OpenAI 兼容协议 (OpenAI / DeepSeek / Kilo / Google 等)</option>
-                  <option value="opencode">OpenCode Console（官方 API Key）</option>
+                  <option value="openai_compat">OpenAI 兼容协议 (OpenAI / DeepSeek / Kilo / OpenCode / Google 等)</option>
                   <option value="anthropic">Anthropic 官方协议 (Claude 原生 Messages)</option>
                 </Select>
               </Field>
@@ -1309,9 +1306,9 @@ export default function Providers() {
               </Field>
             </div>
             <div className="col-span-1 sm:col-span-2">
-              <Field label={isOpenCode(form) ? "OpenCode 仅直连官方 API，不向中转发送密钥" : "出站中转（可选，出口 IP 被上游限流的渠道填这里）"}>
-                <Input disabled={isOpenCode(form)}
-                  value={isOpenCode(form) ? "" : form.egress}
+              <Field label="出站中转（可选，出口 IP 被上游限流的渠道填这里）">
+                <Input
+                  value={form.egress}
                   onChange={(e) => setForm({ ...form, egress: e.target.value })}
                   placeholder="留空 = 直连；示例：https://proxy.own.cloudns.nz"
                 />
@@ -1320,9 +1317,10 @@ export default function Providers() {
             <div className="col-span-1 sm:col-span-2">
               <Field label={isKeylessSlug(form.slug) ? "上游密钥（免 Key 渠道，无需填写）" : form.id ? "追加新密钥（留空保持不变，支持多行批量录入）" : "上游密钥（必填，支持粘贴多个一行一个）"}>
                 <textarea
-                  value={form.key}
+                  disabled={form.slug.trim().toLowerCase() === "opencode"}
+                  value={form.slug.trim().toLowerCase() === "opencode" ? "" : form.key}
                   onChange={(e) => setForm({ ...form, key: e.target.value })}
-                  placeholder={isKeylessSlug(form.slug) ? "该渠道完全免费免 Key，直接保存即可" : "sk-xxxxxxxxxxxxxxxx\nsk-yyyyyyyyyyyyyyyy (支持粘贴多个Key一行一个，自动进入多Key轮换池)"}
+                  placeholder={form.slug.trim().toLowerCase() === "opencode" ? "免费档仅限官方客户端，无需填写密钥" : isKeylessSlug(form.slug) ? "该渠道完全免费免 Key，直接保存即可" : "sk-xxxxxxxxxxxxxxxx\nsk-yyyyyyyyyyyyyyyy (支持粘贴多个Key一行一个，自动进入多Key轮换池)"}
                   rows={2}
                   className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs font-mono text-ink placeholder:text-muted/60 focus:border-brand focus:outline-none"
                 />
@@ -1406,18 +1404,18 @@ export default function Providers() {
               </div>
             </div>
 
-            {!importStep?.manualSelection && <p className="mt-2.5 text-[11px] text-muted">
+            <p className="mt-2.5 text-[11px] text-muted">
               「按上游同步」以上游当前列表为准：上游已不存在的模型会被移除，新增模型自动补齐；
               新增模型默认显示上游真实名，定价里改过对外名的保留自定义名，优先级统一为 10，自定义定价不受影响。
               只想追加个别模型时用「仅导入所选」。
-            </p>}
+            </p>
             <div className="mt-3.5 flex flex-wrap justify-end gap-2">
               <Button variant="ghost" onClick={() => setImportStep(null)}>取消</Button>
               <Button variant="soft" onClick={importPicked} disabled={!importStep?.picked.size}>仅导入所选 ({importStep?.picked.size ?? 0})</Button>
-              {!importStep?.manualSelection && <Button onClick={syncUpstream} disabled={syncing}>
+              <Button onClick={syncUpstream} disabled={syncing}>
                 <RefreshCw size={14} className={syncing ? "animate-spin" : undefined} />
                 {syncing ? "同步中…" : "按上游同步"}
-              </Button>}
+              </Button>
             </div>
           </>
         )}

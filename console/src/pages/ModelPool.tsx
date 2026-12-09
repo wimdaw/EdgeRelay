@@ -179,9 +179,11 @@ export default function ModelPool({ me: _me }: { me: Me }) {
         <div className="flex flex-col gap-3">
           {filteredGroups.map(({ provider, models: pModels }) => {
             const isKeyless =
+              provider.slug === "opencode" ||
               provider.slug === "duckai" ||
               provider.slug === "kilo" ||
               provider.kind === "kilo" ||
+              provider.kind === "opencode" ||
               provider.kind === "duckai";
 
             const protocolLabel =
