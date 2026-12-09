@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { createHash, createCipheriv, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { checkReadiness } from "../src/release-readiness.js";
+import { onRequest } from "../cloud-functions/relay-storage-ready.js";
+
+const config = JSON.parse(await readFile(new URL("../edgeone.json", import.meta.url)));
+assert(!config.cloudFunctions.externalNodeModules.includes("@edgeone/pages-blob"));
+const env = { ENCRYPTION_KEY: randomBytes(32).toString("hex"), SESSION_SECRET: randomBytes(32).toString("hex") };
+const iv = randomBytes(12);
+const cipher = createCipheriv("aes-256-gcm", createHash("sha256").update(env.ENCRYPTION_KEY).digest(), iv);
+const bytes = Buffer.concat([cipher.update("fixture-only", "utf8"), cipher.final(), cipher.getAuthTag()]);
+const sample = "v1:" + iv.toString("hex") + ":" + bytes.toString("hex");
+const rows = { "config:all": { settings: { smtpPassEnc: sample }, providers: [] } };
+const calls = [];
+const factory = data => options => {
+  calls.push(options);
+  return { get: async (key, read) => {
+    assert.deepEqual(read, { type: "json", consistency: "strong" });
+    return data[key] ?? null;
+  } };
+};
+const probe = (e, data, full = true) => checkReadiness(e, factory(data), full);
+assert.equal(await probe({}, rows, false), true);
+assert.equal(calls.at(-1), "edgerelay-db");
+assert.equal(await probe(env, rows), true);
+assert.equal(await probe({ ...env, ENCRYPTION_KEY: randomBytes(32).toString("hex") }, rows), false);
+assert.equal(await probe({ SESSION_SECRET: env.SESSION_SECRET }, rows), false);
+assert.equal(await probe({ ...env, SESSION_SECRET: env.ENCRYPTION_KEY }, rows), false);
+assert.equal(await probe(env, { "config:all": { settings: {}, providers: [] } }), false);
+assert.equal(await probe(env, {}, false), false);
+assert.equal(await probe(env, { "settings:platform": { epayKeyEnc: sample }, "providers:all": [] }), true);
+assert.equal(await probe(env, { "config:all": { settings: {}, providers: [{id:"fixture"}] }, "provider_keys:fixture:s0": [{encryptedKey:sample}] }), true);
+assert.equal(await probe({ ...env, EDGEONE_TOKEN_NEW: "fixture-token" }, rows), false);
+assert.equal(await probe({ ...env, EDGEONE_TOKEN_NEW: "fixture-token", EDGEONE_PROJECT_ID: "fixture-id" }, rows), true);
+assert.equal(calls.at(-1).projectId, "fixture-id");
+assert.equal(await checkReadiness(env, () => { throw Error("fixture backend unavailable"); }), false);
+const response = await onRequest({ request: new Request("https://example.test/relay-storage-ready", {method:"POST"}) });
+assert.equal(response.status, 405);
+assert.equal(response.headers.get("cache-control"), "no-store");
+console.log("PASS release readiness: official packaging policy, read-only store modes, explicit secrets, existing ciphertext compatibility and HTTP contract");

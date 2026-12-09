@@ -15,7 +15,6 @@
       }
     },
     "externalNodeModules": [
-      "@edgeone/pages-blob",
       "wreq-js",
       "@wreq-js/binding-linux-x64-gnu"
     ]
