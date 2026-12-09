@@ -45,6 +45,7 @@ async function resolveRoutes(env: Env, publicModel: string): Promise<UpstreamRou
 
 async function logUsage(
   env: Env,
+  executionId: string,
   args: {
     requestId: string;
     userId: string;
@@ -62,7 +63,7 @@ async function logUsage(
 ): Promise<void> {
   await Promise.all([
     addUsageRecord(env, {
-      id: uuid(),
+      id: executionId,
       requestId: args.requestId,
       userId: args.userId,
       apiKeyId: args.apiKeyId,
@@ -103,6 +104,7 @@ export async function runImagesGenerations(
   requestId: string,
   started: number
 ): Promise<Response> {
+  const executionId = uuid();
   let concKeyId: string | null = null;
   try {
     if (!body.model) throw new ApiError(400, ErrorCode.BAD_REQUEST, "缺少 model");
@@ -144,7 +146,7 @@ export async function runImagesGenerations(
         if (route.providerKeyId !== "keyless") {
           await recordKeySuccess(env, route.providerId, route.providerKeyId).catch(() => {});
         }
-        await logUsage(env, {
+        await logUsage(env, executionId, {
           requestId,
           userId: auth.userId,
           apiKeyId: auth.keyId,
@@ -183,7 +185,7 @@ export async function runImagesGenerations(
       if (!lastIsQueueFull && result.httpStatus < 500 && result.httpStatus !== 429) break;
     }
 
-    await logUsage(env, {
+    await logUsage(env, executionId, {
       requestId,
       userId: auth.userId,
       apiKeyId: auth.keyId,

@@ -710,14 +710,11 @@ adminRouter.post("/actions", async (c) => {
 
       /* ---- 视频任务巡检（外部监控用）：刷新未完成任务并返回本轮新完成的 ---- */
       case "video_tasks": {
-        const { listVideoTasks, refreshVideoTask, isTerminalVideoStatus } = await import("../video");
-        const limit = Math.min(100, Math.max(1, Number(p.limit ?? 30) || 30));
-        const all = await listVideoTasks(env, { limit });
-        const pending = all.filter((t) => !isTerminalVideoStatus(t.status)).slice(0, 15);
+        const { inspectVideoTasks } = await import("./video-inspection");
+        const { scanned, checked } = await inspectVideoTasks(env, "admin", Number(p.limit) || 15);
         const newlyCompleted: any[] = [];
         const progress: any[] = [];
-        for (const t of pending) {
-          const r = await refreshVideoTask(env, t);
+        for (const { task: r } of checked) {
           progress.push({ id: r.id, status: r.status, progress: r.progress, model: r.model });
           if (r.status === "completed") {
             newlyCompleted.push({ id: r.id, url: r.url, model: r.model, created_at: r.createdAt, user_id: r.userId });
@@ -728,8 +725,8 @@ adminRouter.post("/actions", async (c) => {
         return json({
           ok: true,
           result: {
-            scanned: all.length,
-            pending: pending.length,
+            scanned,
+            pending: checked.length,
             newly_completed: newlyCompleted,
             progress,
           },
@@ -1791,17 +1788,7 @@ adminRouter.get("/usage/logs", async (c) => {
     const model = (c.req.query("model") || "").trim();
     const userId = (c.req.query("userId") || "").trim();
 
-    let records: any[] = [];
-    records = await getRecentUsageRecords(c.env);
-    if (!records.length) {
-      // 兼容历史数据：旧版本没有最近索引，扫描记录 key 并按写入时间倒序
-      const store = getBlobStore(c.env);
-      const res = await store.list({ prefix: "usage:record:", paginate: false, consistency: "strong" });
-      const loaded = await Promise.all(
-        (res.blobs || []).slice(0, 300).map((b) => store.get(b.key, { type: "json", consistency: "strong" }).catch(() => null))
-      );
-      records = loaded.filter(Boolean).sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
-    }
+    const records = await getRecentUsageRecords(c.env);
 
     const matched = records.filter((r: any) =>
       (!status || r.status === status) &&

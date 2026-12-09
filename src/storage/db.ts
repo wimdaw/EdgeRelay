@@ -7,7 +7,7 @@
  *  - 所有写入必须在请求生命周期内 await 完成，绝不能依赖后台定时器
  *  - settings/providers/models/pricing 合并为单键 config:all，一次读取替代四次
  */
-import { createOnce, getBlobStore } from "./blob-store";
+import { createOnce, getBlobStore, type BlobStore } from "./blob-store";
 export { getBlobStore };
 import { TtlCache, mapLimit } from "./cache";
 import {
@@ -33,6 +33,7 @@ import {
   type AppealRecord,
 } from "../types";
 import { recordUserSummary } from "./user-summary";
+import { saveExecution, indexExecution, readUsageLog } from "./usage-log";
 import { current, append } from "./journal";
 import { getOrCreateBalance } from "./wallet";
 export { changeWallet, getOrCreateBalance, getLedgerEntries } from "./wallet";
@@ -894,28 +895,17 @@ export async function redeemCodeAtomic(
 // 8. 用量日志与聚合统计 (Usage Logs)
 // ==========================================
 
-/**
- * 热路径写入：一次性四路并行的「写单条 + 日汇总 + 最近列表 + 用户日列表」，
- * 全部在本请求生命周期内 await 完成（EdgeOne 进程不跨请求复用，不能依赖后台定时器）。
- * 可选携带本请求待提交的 Key 记录（lastUsedAt/spentUsd）一起落库。
- */
-export async function addUsageRecord(
-  env: any,
-  record: UsageRecord,
-  extra?: { apiKeyWrite?: { keyHash: string; record: ApiKeyRecord } }
-): Promise<void> {
+/** 每次执行独立保存；任一投影写入中断，都可以用同一执行 ID 补齐。 */
+export async function addUsageRecord(env: any, record: UsageRecord): Promise<void> {
   const store = getBlobStore(env);
-  const date = new Date(record.createdAt * 1000).toISOString().slice(0, 10);
-
-  // 先固定旧明细的期初值，再更新仅保留 200 条的展示索引。
-  await recordUserSummary(env, record, date);
-  const jobs: Promise<unknown>[] = [
-    store.setJSON(`usage:record:${record.requestId}`, record),
-    updateDailyUsage(env, store, date, record),
-    updateRecentUsage(env, store, record),
-    updateUserDailyUsage(env, store, record, date),
-  ];
-  await Promise.all(jobs);
+  const saved = await saveExecution(store, record);
+  const date = new Date(saved.createdAt * 1000).toISOString().slice(0, 10);
+  const results = await Promise.allSettled([
+    ...indexExecution(store, saved, date),
+    recordUserSummary(env, saved, date),
+    updateDailyUsage(store, date, saved),
+  ]);
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 /**
@@ -1039,34 +1029,14 @@ function mergeDaily(date: string, a: DailyUsageSummary, b: DailyUsageSummary): D
   return out;
 }
 
-async function updateDailyUsage(env: any, store: any, date: string, record: UsageRecord): Promise<void> {
-  // 幂等键用 requestId：同一请求重试会带同一个 requestId，但每次都会生成新的记录 id
-  const op = record.requestId || record.id;
-  const prefix = dailyShardKey(date, shardOf(op));
+async function updateDailyUsage(store: BlobStore, date: string, record: UsageRecord): Promise<void> {
   await append(
     store,
-    prefix,
-    op,
+    dailyShardKey(date, shardOf(record.id)),
+    { executionId: record.id },
     async () => emptyDaily(date),
-    (prev) => addToDaily(normalizeDaily(date, prev), record)
+    prev => addToDaily(normalizeDaily(date, prev), record)
   );
-}
-
-async function updateRecentUsage(env: any, store: any, record: UsageRecord): Promise<void> {
-  const key = "usage:recent";
-  const cur: UsageRecord[] = (await store.get(key, { type: "json", consistency: "strong" })) || [];
-  // 按 requestId 去重，保证并发/重试写入幂等
-  const seen = new Set(cur.map((r) => r.requestId));
-  const merged = (seen.has(record.requestId) ? cur.slice() : [record].concat(cur)).slice(0, 200);
-  await store.setJSON(key, merged);
-}
-
-async function updateUserDailyUsage(env: any, store: any, record: UsageRecord, date: string): Promise<void> {
-  const key = `usage:user:${record.userId}:${date}`;
-  const cur: UsageRecord[] = (await store.get(key, { type: "json", consistency: "strong" })) || [];
-  const seen = new Set(cur.map((r) => r.requestId));
-  const merged = (seen.has(record.requestId) ? cur.slice() : [record].concat(cur)).slice(0, 200);
-  await store.setJSON(key, merged);
 }
 
 export async function getDailyUsage(env: any, date: string): Promise<DailyUsageSummary | null> {
@@ -1088,15 +1058,12 @@ export async function getDailyUsage(env: any, date: string): Promise<DailyUsageS
   return total;
 }
 
-export async function getUserUsageRecords(env: any, userId: string, date: string): Promise<UsageRecord[]> {
-  const store = getBlobStore(env);
-  return (await store.get(`usage:user:${userId}:${date}`, { type: "json", consistency: "strong" })) || [];
+export async function getUserUsageRecords(env: any, userId: string, date: string, limit = 200): Promise<UsageRecord[]> {
+  return readUsageLog(getBlobStore(env), { userId, date }, limit);
 }
 
-/** 最近用量记录，供后台用量日志使用 */
 export async function getRecentUsageRecords(env: any): Promise<UsageRecord[]> {
-  const store = getBlobStore(env);
-  return (await store.get("usage:recent", { type: "json", consistency: "strong" })) || [];
+  return readUsageLog(getBlobStore(env));
 }
 
 // ==========================================

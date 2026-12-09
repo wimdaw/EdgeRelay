@@ -1,6 +1,8 @@
 import { createOnce, type BlobStore } from "./blob-store";
 
-type Version<T> = { version: number; operation: string; value: T };
+// 新用量操作与升级前客户端自选的字符串标识隔离；旧日志、钱包等仍使用原格式。
+type Operation = string | { executionId: string };
+type Version<T> = { version: number; operation: Operation; value: T };
 const opts = { type: "json", consistency: "strong" } as const;
 export const versionKey = (prefix: string, version: number) => prefix + ":v:" + version;
 
@@ -22,8 +24,10 @@ export async function current<T>(store: BlobStore, prefix: string, initial: () =
   }
 }
 
-export async function append<T>(store: BlobStore, prefix: string, operation: string, initial: () => Promise<T>, change: (prev: T) => T): Promise<Version<T>> {
-  const key = prefix + ":op:" + encodeURIComponent(operation);
+export async function append<T>(store: BlobStore, prefix: string, operation: Operation, initial: () => Promise<T>, change: (prev: T) => T): Promise<Version<T>> {
+  const key = typeof operation === "string"
+    ? prefix + ":op:" + encodeURIComponent(operation)
+    : prefix + ":exec-op:" + encodeURIComponent(operation.executionId);
   let marker = await store.get(key, opts);
   if (marker?.done) return at(store, prefix, marker.done, initial);
   let row = await current(store, prefix, initial);
@@ -37,7 +41,8 @@ export async function append<T>(store: BlobStore, prefix: string, operation: str
     const next = await store.get(k, opts);
     if (next) {
       row = next;
-      if (row.operation === operation) break;
+      if (typeof operation === "string" ? row.operation === operation :
+        typeof row.operation !== "string" && row.operation.executionId === operation.executionId) break;
       continue;
     }
     const candidate = { version: row.version + 1, operation, value: change(row.value) };

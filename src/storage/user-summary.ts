@@ -22,11 +22,8 @@ async function baseline(env: any,uid: string,date: string,persist: boolean): Pro
   if (persist && !(await createOnce(store,k,base))) return await store.get(k,opts);
   return base;
 }
-/** 幂等键：同一请求重试会带同一个 requestId，但会生成新的记录 id */
-const opKey = (r: UsageRecord) => r.requestId || r.id;
-
 export async function recordUserSummary(env: any,r: UsageRecord,date: string): Promise<void> {
-  await append(getBlobStore(env),key(r.userId,date),opKey(r),()=>baseline(env,r.userId,date,true),s=>add(s,r));
+  await append(getBlobStore(env),key(r.userId,date),{executionId:r.id},()=>baseline(env,r.userId,date,true),s=>add(s,r));
 }
 export async function getUserSummary(env: any,uid: string,date: string): Promise<Summary> {
   return (await current(getBlobStore(env),key(uid,date),()=>baseline(env,uid,date,false))).value;

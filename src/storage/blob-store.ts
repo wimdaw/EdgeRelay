@@ -8,7 +8,7 @@ export interface BlobStore {
   set(key: string, value: any, options?: any): Promise<void>;
   setJSON(key: string, value: any, options?: any): Promise<void>;
   delete(key: string): Promise<void>;
-  list(options?: { prefix?: string; cursor?: string; paginate?: boolean; consistency?: 'strong' | 'eventual' }): Promise<{
+  list(options?: { prefix?: string; cursor?: string; paginate?: boolean; limit?: number; consistency?: 'strong' | 'eventual' }): Promise<{
     blobs: Array<{ key: string; size?: number; uploadedAt?: string }>;
     cursor?: string;
   }>;
@@ -55,7 +55,11 @@ function createMemoryStore(): BlobStore {
       for (const k of map.keys()) {
         if (k.startsWith(prefix)) blobs.push({ key: k });
       }
-      return { blobs };
+      blobs.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      const remaining = opts?.cursor ? blobs.filter(b => b.key > opts.cursor) : blobs;
+      const size = opts?.limit ?? (opts?.paginate === false ? 1000 : remaining.length);
+      const page = remaining.slice(0, size);
+      return { blobs: page, cursor: page.length && page.length < remaining.length ? page[page.length - 1].key : undefined };
     },
   };
 }

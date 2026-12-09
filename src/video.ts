@@ -573,37 +573,33 @@ if(state.status!=='completed'&&state.status!=='failed'&&state.status!=='cancelle
 /* 任务列表（管理端巡检 / 客户端查询）                                      */
 /* ==================================================================== */
 
-/**
- * 列出视频任务：可按用户过滤，按创建时间倒序
- *
- * 不能先截断再按用户过滤：KV list 的顺序不保证按时间，截断后新任务可能根本扫不到
- * （普通用户查自己的列表时尤其明显）。这里完整扫描全部任务键，按用户过滤后再排序截断。
- */
+/** 逐页读取，展示列表与巡检队列分别从同一批记录中挑选。 */
+export async function visitVideoTasks(env: Env, visit: (rows: VideoTaskRecord[]) => void): Promise<void> {
+  const kv = getKV(env), prefix = "video:task:";
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list({ prefix, cursor });
+    const rows = await mapLimit(page.keys, 12, k => loadVideoTask(env, k.name.slice(prefix.length)));
+    visit(rows.filter((r): r is VideoTaskRecord => !!r?.id));
+    if (!page.list_complete && (!page.cursor || page.cursor === cursor)) throw new Error("视频列表分页未推进");
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+}
+
+export function newestVideoFirst(a: VideoTaskRecord, b: VideoTaskRecord): number {
+  return (b.createdAt || 0) - (a.createdAt || 0) || a.id.localeCompare(b.id);
+}
+
 export async function listVideoTasks(
   env: Env,
   opts: { userId?: string; limit?: number } = {}
 ): Promise<VideoTaskRecord[]> {
   const limit = Math.min(200, Math.max(1, opts.limit ?? 20));
-  let names: string[] = [];
-  try {
-    const kv = getKV(env);
-    let cursor: string | undefined;
-    do {
-      const res = await kv.list({ prefix: "video:task:", cursor });
-      names.push(...res.keys.map((k) => k.name));
-      cursor = res.list_complete ? undefined : res.cursor;
-    } while (cursor);
-  } catch {
-    return [];
-  }
-
-  const ids = names.map((n) => n.slice("video:task:".length));
-  const loaded = await mapLimit(ids, 12, async (id) => await loadVideoTask(env, id));
-  const records = loaded.filter(
-    (rec): rec is VideoTaskRecord => !!rec && (!opts.userId || rec.userId === opts.userId)
-  );
-  records.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return records.slice(0, limit);
+  let latest: VideoTaskRecord[] = [];
+  await visitVideoTasks(env, rows => {
+    latest = latest.concat(rows.filter(t => !opts.userId || t.userId === opts.userId)).sort(newestVideoFirst).slice(0, limit);
+  });
+  return latest;
 }
 
 /** 取任务对应上游明文 Key */

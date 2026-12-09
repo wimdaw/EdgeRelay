@@ -380,7 +380,9 @@ export interface LedgerEntryRecord {
 }
 
 export interface UsageRecord {
+  /** 服务端生成的执行 ID；同一次落库重试不变。 */
   id: string;
+  /** 客户端追踪号，可重复，不用来计数或定位明细。 */
   requestId: string;
   userId: string;
   userEmail?: string | null;

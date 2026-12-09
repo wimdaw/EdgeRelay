@@ -183,6 +183,7 @@ export async function runChatPipeline(
 ): Promise<Response> {
   const env = c.env as Env;
   const { requestId, started, keyId, userId, orgId, limits, ip, keyRow } = auth;
+  const executionId = uuid();
   let released = false;
   let ownsConcurrency = false;
   let pendingHold: { scope: string; id: string; amount: number } | undefined;
@@ -263,7 +264,7 @@ export async function runChatPipeline(
     ownsConcurrency = limits.concurrency > 0;
     if (mod.flagged) {
       await commitBatch(env, {
-        id: uuid(),
+        id: executionId,
         requestId,
         userId,
         apiKeyId: keyId,
@@ -325,7 +326,6 @@ export async function runChatPipeline(
 
     pendingHold = { scope, id: holdId, amount: estCost };
     let settlement: Promise<void> | undefined;
-    const operationId = uuid();
     const finalize = (args: {
       route: UpstreamRoute;
       promptTokens: number;
@@ -347,11 +347,11 @@ export async function runChatPipeline(
         userId,
         apiKeyId: keyId,
         unlimited: userRole === "superadmin",
-        operationId,
+        operationId: executionId,
       });
       await reportTokenUsage(env, keyId, args.promptTokens + args.completionTokens);
       await commitBatch(env, {
-        id: uuid(),
+        id: executionId,
         requestId,
         userId,
         apiKeyId: keyId,
@@ -526,7 +526,7 @@ export async function runChatPipeline(
             await releaseConcurrency(env, keyId);
           }
           await commitBatch(env, {
-            id: uuid(),
+            id: executionId,
             requestId,
             userId,
             apiKeyId: keyId,
@@ -649,7 +649,7 @@ export async function runChatPipeline(
       await releaseConcurrency(env, keyId);
     }
     await commitBatch(env, {
-      id: uuid(),
+      id: executionId,
       requestId,
       userId,
       apiKeyId: keyId,

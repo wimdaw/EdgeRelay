@@ -9,9 +9,8 @@
 import { Hono } from "hono";
 import type { Env } from "../types";
 import { ApiError, ErrorCode, errorResponse } from "../errors";
-import { verifyVideoToken } from "../video";
-import { listVideoTasks, refreshVideoTask, isTerminalVideoStatus, isWaitingSlot } from "../video";
-import { retryQueuedVideoTask } from "./video";
+import { verifyVideoToken, isTerminalVideoStatus, isWaitingSlot } from "../video";
+import { inspectVideoTasks } from "./video-inspection";
 
 export const monitorRouter = new Hono<{ Bindings: Env }>();
 
@@ -25,18 +24,13 @@ monitorRouter.get("/video", async (c) => {
       throw new ApiError(403, ErrorCode.FORBIDDEN, "监控链接无效或已过期");
     }
 
-    const all = await listVideoTasks(env, { limit: 50 });
-    const pending = all.filter((t) => !isTerminalVideoStatus(t.status)).slice(0, 15);
+    const { scanned, recent, checked } = await inspectVideoTasks(env, "monitor");
     const completed: any[] = [];
     const refreshed: any[] = [];
     let retried = 0;
 
-    for (const t of pending) {
-      // 排队等空位的任务没有上游任务号，回查没意义：由这里负责按 60s 节奏重投，
-      // 外部定时器（cron-job / UptimeRobot 打这个地址）就是整站的心跳。
-      const beforeRetry = t.retryCount ?? 0;
-      const r = isWaitingSlot(t) ? await retryQueuedVideoTask(env, t) : await refreshVideoTask(env, t);
-      if ((r.retryCount ?? 0) > beforeRetry) retried++;
+    for (const { task: r, retried: didRetry } of checked) {
+      if (didRetry) retried++;
       refreshed.push({
         id: r.id,
         model: r.model,
@@ -74,13 +68,13 @@ monitorRouter.get("/video", async (c) => {
     return new Response(
       JSON.stringify({
         ok: true,
-        scanned: all.length,
-        pending: pending.length - completed.length,
+        scanned,
+        pending: checked.length - completed.length,
         queue_waiting: refreshed.filter((x) => x.waiting_slot).length,
         retried,
         checkin,
         newly_completed: completed,
-        tasks: all.slice(0, 20).map((t) => {
+        tasks: recent.map((t) => {
           const fresh = refreshed.find((x) => x.id === t.id);
           return (
             fresh ?? {

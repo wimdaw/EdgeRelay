@@ -95,6 +95,7 @@ function waitMsFromBody(body: VideoBody): number {
 
 async function logUsage(
   env: Env,
+  executionId: string,
   args: {
     requestId: string;
     userId: string;
@@ -113,7 +114,7 @@ async function logUsage(
 ): Promise<void> {
   await Promise.all([
     addUsageRecord(env, {
-      id: uuid(),
+      id: executionId,
       requestId: args.requestId,
       userId: args.userId,
       userEmail: args.userEmail ?? null,
@@ -170,6 +171,7 @@ export async function runVideoCreate(
   started: number,
   origin: string
 ): Promise<Response> {
+  const executionId = uuid();
   let concKeyId: string | null = null;
 
   try {
@@ -286,7 +288,7 @@ export async function runVideoCreate(
     }
 
     if (!record) {
-      await logUsage(env, {
+      await logUsage(env, executionId, {
         requestId,
         userId: auth.userId,
         apiKeyId: auth.keyId,
@@ -370,7 +372,7 @@ export async function runVideoCreate(
       }
     }
 
-    await logUsage(env, {
+    await logUsage(env, executionId, {
       requestId,
       userId: auth.userId,
       apiKeyId: auth.keyId,

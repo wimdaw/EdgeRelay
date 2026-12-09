@@ -96,7 +96,7 @@ try {
   assert((await db.listAllUsers(env)).some(u=>u.id==="orphan-user"),"主记录存在但名单缺失的用户应出现在后台列表");
 
   /* ---- 并发用量：全站日汇总不能丢计数（旧实现读改写会互相覆盖） ---- */
-  const day="2026-01-02",stamp=Math.floor(new Date(day+"T12:00:00Z").getTime()/1000);
+  const stamp=now+86400,day=new Date(stamp*1000).toISOString().slice(0,10);
   const burst=Array.from({length:40},(_,n)=>({id:"burst-"+n,requestId:"burst-req-"+n,userId:uid,publicModel:"burst",providerId:"fixture-provider",status:n%2?"error":"success",httpStatus:n%2?500:200,promptTokens:3,completionTokens:2,costUsd:0.5,latencyMs:10,createdAt:stamp}));
   await Promise.all(burst.map(r=>db.addUsageRecord(env,r)));
   const daily=await db.getDailyUsage(env,day);
@@ -108,10 +108,51 @@ try {
   assert.equal(daily.byProvider["fixture-provider"].requests,40);
   await db.addUsageRecord(env,burst[0]);
   assert.equal((await db.getDailyUsage(env,day)).requests,40,"重试同一条记录不得重复累加");
-  // 重试会生成新的记录 id，但 requestId 相同：日汇总与个人汇总都不得重复计数
-  await db.addUsageRecord(env,{...burst[0],id:"retry-with-new-id"});
-  assert.equal((await db.getDailyUsage(env,day)).requests,40,"同一 requestId 换新 id 重试不得重复计数");
-  assert.equal((await getUserSummary(env,uid,day)).requests,40,"个人日汇总同样按 requestId 幂等");
+  const ids=rows=>rows.map(r=>r.id).sort();
+  assert.deepEqual(ids(await db.getUserUsageRecords(env,uid,day)),ids(burst),"个人并发明细完整");
+  assert.deepEqual(ids((await db.getRecentUsageRecords(env)).filter(r=>r.publicModel==="burst")),ids(burst),"全站并发明细完整");
+
+  // 同一追踪号可以对应多个实际执行，也可以被不同用户使用。
+  const other={...burst[0],id:"second-execution"};
+  const peer={...burst[0],id:"peer-execution",userId:owner};
+  await Promise.all([other,peer,other].map(r=>db.addUsageRecord(env,r)));
+  assert.equal((await db.getDailyUsage(env,day)).requests,42);
+  assert.equal((await getUserSummary(env,uid,day)).requests,41);
+  assert.equal((await getUserSummary(env,owner,day)).requests,1);
+  assert.deepEqual(ids((await db.getRecentUsageRecords(env)).filter(r=>r.requestId===other.requestId)),ids([burst[0],other,peer]));
+  assert.deepEqual(ids(await db.getUserUsageRecords(env,owner,day)),[peer.id]);
+  // 旧版请求号标记恰好等于新执行 ID，也不能吞掉升级后的记录。
+  const nextStamp=stamp+86400,nextDay=new Date(nextStamp*1000).toISOString().slice(0,10);
+  const old={...burst[0],id:"before-upgrade",requestId:"after-upgrade",createdAt:nextStamp};
+  await store.setJSON("usage:record:"+old.requestId,old);
+  assert((await db.getRecentUsageRecords(env)).some(r=>r.id===old.id),"仅有原始记录的旧备份仍可读");
+  await store.setJSON("usage:recent",[old]);
+  await store.setJSON("usage:user:"+uid+":"+nextDay,[old]);
+  const prefix="usage:summary:"+uid+":"+nextDay;
+  const oldSummary={requests:1,success:1,prompt:3,completion:2,cost:0.5,byModel:{burst:{n:1,cost:0.5}}};
+  await store.setJSON(prefix+":v:1",{version:1,operation:old.requestId,value:oldSummary});
+  await store.setJSON(prefix+":head",{version:1});
+  await store.setJSON(prefix+":op:"+old.requestId,{done:1});
+  const added={...old,id:old.requestId,createdAt:nextStamp+1};
+  await db.addUsageRecord(env,added);
+  assert.equal((await getUserSummary(env,uid,nextDay)).requests,2);
+  assert.deepEqual((await db.getUserUsageRecords(env,uid,nextDay)).map(r=>r.id),[added.id,old.id]);
+
+  // 一条索引写入失败且随后跨天重试，仍只使用第一次执行的日期、金额和明细。
+  const partial={...added,id:"repair-me",costUsd:1.25};
+  let failIndex=true;
+  store.setJSON=async(k,...a)=>{
+    if(failIndex && k.startsWith("usage:v2:user:")){failIndex=false;throw Error("fixture index unavailable")}
+    return setJSON(k,...a);
+  };
+  try {await assert.rejects(db.addUsageRecord(env,partial),/fixture index unavailable/)}
+  finally {store.setJSON=setJSON}
+  await db.addUsageRecord(env,{...partial,createdAt:nextStamp+86400,costUsd:9});
+  const repaired=(await db.getUserUsageRecords(env,uid,nextDay)).filter(r=>r.id===partial.id);
+  assert.deepEqual(repaired,[partial]);
+  assert.equal((await getUserSummary(env,uid,nextDay)).requests,3);
+  assert.equal((await db.getDailyUsage(env,nextDay)).totalCostUsd,1.75);
+  assert.equal(await db.getDailyUsage(env,new Date((nextStamp+86400)*1000).toISOString().slice(0,10)),null);
   // 历史覆盖键仍可读，并与新计数合并
   const legacyDay="2025-12-31";
   await store.setJSON("usage:daily:"+legacyDay,{date:legacyDay,requests:7,successRequests:6,promptTokens:1,completionTokens:1,totalCostUsd:1,totalLatencyMs:0,byModel:{old:{requests:7,promptTokens:1,completionTokens:1,costUsd:1}},byProvider:{}});
@@ -136,6 +177,48 @@ try {
   assert.equal(allTasks[0].id,"vt-339","全量列表同样按创建时间倒序");
   assert.equal((await video.listVideoTasks(env,{userId:"other-owner",limit:3}))[0].id,"vt-338","其它用户也能看到自己的最新任务");
 
+  // “最近 20 项”只供展示；旧待处理任务即使不在展示窗口内也必须能推进。
+  const waiting={id:"old-due",model:"fixture-video",userId:uid,status:"queued",requestBody:{prompt:"fixture"},
+    upstreamTaskId:"",createdAt:now-8000,updatedAt:now-4000,nextRetryAt:now-1000,retryCount:video.MAX_QUEUE_RETRIES};
+  await video.saveVideoTask(env,waiting);
+  await video.saveVideoTask(env,{...waiting,id:"not-due",nextRetryAt:now+3600});
+  const monitorToken=await video.signVideoToken(env,"__video_monitor__");
+  const originalList=store.list.bind(store);
+  let videoPages=0;
+  store.list=async opts=>{
+    if(opts?.prefix==="kv/"+encodeURIComponent("video:task:")) {
+      videoPages++;
+      return originalList({...opts,limit:19});
+    }
+    return originalList(opts);
+  };
+  let heartbeat;
+  try {heartbeat=await req("/api/monitor/video?token="+encodeURIComponent(monitorToken))}
+  finally {store.list=originalList}
+  assert(videoPages>1);
+  assert.equal(heartbeat.status,200);
+  const report=await heartbeat.json();
+  assert(report.newly_completed.some(t=>t.id===waiting.id&&t.status==="failed"),"巡检没有跳过旧的到期任务");
+  assert.equal((await video.loadVideoTask(env,"not-due")).status,"queued","未到期不重投");
+  assert.equal(report.tasks.length,20,"展示页仍只返回最近任务");
+  assert.equal(report.scanned,342,"巡检扫完所有分页");
+
+  const stalled=Array.from({length:17},(_,n)=>({...waiting,id:"stalled-"+n,status:"in_progress",
+    upstreamTaskId:"fixture-upstream-"+n,providerId:"missing-fixture-provider",requestBody:undefined}));
+  await Promise.all(stalled.map(t=>video.saveVideoTask(env,t)));
+  assert.equal((await post("/api/auth/stepup",{password:"Strong-Fixture-Password"},admin)).status,200);
+  const inspect=async()=>{
+    const r=await post("/api/admin/actions",{action:"video_tasks",payload:{limit:15}},admin);
+    assert.equal(r.status,200);
+    const {result}=await r.json();
+    assert(result.progress.length<=15);
+    return result.progress.map(t=>t.id);
+  };
+  const inspected=await inspect();
+  await Promise.all(stalled.map(t=>video.saveVideoTask(env,{...t,id:"new-"+t.id,createdAt:now,updatedAt:now})));
+  assert.deepEqual([...new Set([...inspected,...(await inspect())])].sort(),ids(stalled),
+    "重复巡检应轮到所有可回查任务，不能被原地不动的任务占满名额");
+
   const order={outTradeNo:"fixture-order",amount:2,userId:uid,channel:"alipay",createdAt:now,status:"pending"};
   await kv.put("epay:order:"+order.outTradeNo,JSON.stringify(order),{expirationTtl:3600});
   await kv.put("video:task:fixture","{}",{expirationTtl:3600});await kv.put("emailcode:fixture","placeholder",{expirationTtl:60});
@@ -157,5 +240,5 @@ try {
     const cb=await req("/api/auth/oauth?provider=github&callback=1&code=test&state="+dest.searchParams.get("state"),{headers:{cookie:cookie(o)}});
     assert.equal(cb.status,302);assert.equal(cb.headers.get("location"),"/dashboard");assert((await db.getUserByEmail(env,"social@example.test")).emailVerifiedAt);
   }finally{globalThis.fetch=original}
-  console.log("PASS EdgeOne integrity: policy, bootstrap, referral, parallel wallet, interrupted commit, settlement, usage, backup restore, payment retries and OAuth");
+  console.log("PASS EdgeOne integrity: concurrent execution logs, replay and legacy summaries, paged/fair video inspection, policy, wallets, backups, payments and OAuth");
 } finally { await fs.rm(tmp,{recursive:true,force:true}); }

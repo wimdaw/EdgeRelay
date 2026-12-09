@@ -67,9 +67,9 @@ usageRouter.get("/logs", async (c) => {
   try {
     const user = await requireUser(hCtx);
     const today = new Date().toISOString().slice(0, 10);
-    const records = await getUserUsageRecords(c.env, user.id, today);
+    const records = await getUserUsageRecords(c.env, user.id, today, 50);
 
-    const logs = records.slice(0, 50).map((r) => ({
+    const logs = records.map((r) => ({
       id: r.id,
       request_id: r.requestId,
       user_id: r.userId,

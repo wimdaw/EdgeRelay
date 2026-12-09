@@ -384,7 +384,7 @@ let apiKeyId = "";
       Array.from({ length: 8 }, (_, i) =>
         request("/v1/chat/completions", {
           method: "POST",
-          headers: { authorization: `Bearer ${apiKeyPlaintext}`, "content-type": "application/json" },
+          headers: { authorization: `Bearer ${apiKeyPlaintext}`, "content-type": "application/json", "x-request-id": "fixture-batch-trace" },
           body: { model: "mock-model", messages: [{ role: "user", content: `p${i}` }], stream: false },
         })
       )
@@ -395,6 +395,8 @@ let apiKeyId = "";
     await new Promise((r) => setTimeout(r, 1200));
     const logsData = await (await request("/api/admin/usage/logs?limit=20", { headers: { cookie: adminCookie } })).json();
     const mockLogs = (logsData.logs || []).filter((l) => l.public_model === "mock-model");
+    const batchLogs = mockLogs.filter((l) => l.request_id === "fixture-batch-trace");
+    assert(batchLogs.length === 8 && new Set(batchLogs.map((l) => l.id)).size === 8, "共用追踪号的八次实际执行分别保留明细");
     assert(mockLogs.length >= 10, `用量日志已记录模拟模型调用（${mockLogs.length} 条）`);
     assert(mockLogs.some((l) => l.status === "success" && l.prompt_tokens === 7 && l.completion_tokens === 5), "流式 usage 统计正确计入（7/5 tokens）");
 
