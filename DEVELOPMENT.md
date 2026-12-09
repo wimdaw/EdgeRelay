@@ -15,7 +15,7 @@
   * 预设域名：`https://edgerelay-v95oz4bs.edgeone.dev`
 * **运行节点与规格**：锁定分配在 **日本东京 (`ap-tokyo`)** 海外节点，单次请求超时上限已设置为 **120 秒**。
 * **数据持久化存储**：EdgeOne Blob 强一致数据库 `edgerelay-db` (Project ID: `makers-fdbswhfbvvwm`)。
-* **管理员账号**：`hackerxiaow@gmail.com` / `yxy.@990524gdg`
+* **管理员访问**：凭据仅通过受控的密码管理器交付。不要在文档、源码或工单中记录真实账号密码。
 
 ---
 
