@@ -7,7 +7,7 @@
  *  - 变更先记在请求内缓存，由 commitRateLimits 在请求生命周期内 await 落库
  *  - 分钟窗口过期后自动从零开始（新进程读到旧分钟键会被忽略）
  */
-import { getBlobStore } from "./storage/blob-store";
+import { createOnce, getBlobStore } from "./storage/blob-store";
 import { sha256Hex } from "./crypto";
 
 type RlState = {
@@ -137,10 +137,7 @@ export async function releaseConcurrency(env: any, keyId: string): Promise<void>
 export async function claimSignatureNonce(env: any, sigHash: string, ts: string): Promise<boolean> {
   const key = `nonce:${sigHash}:${ts}`;
   const store = getBlobStore(env);
-  const existing = await store.get(key, { type: "json", consistency: "strong" });
-  if (existing) return false;
-  await store.setJSON(key, { v: 1, expiresAt: Math.floor(Date.now() / 1000) + 600 });
-  return true;
+  return createOnce(store, key, { expiresAt: Math.floor(Date.now() / 1000) + 600 });
 }
 
 export async function sigHashOf(sig: string): Promise<string> {

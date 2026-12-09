@@ -12,11 +12,11 @@
 import type { HandlerCtx } from "./types";
 import { ApiError, ErrorCode } from "./errors";
 import { uuid } from "./crypto";
+import { createOnce, getBlobStore } from "./storage/blob-store";
 import {
   getAllPricing,
   getOrCreateBalance,
-  updateBalance,
-  appendLedgerEntries,
+  changeWallet,
   touchApiKeyUsage,
 } from "./storage/db";
 
@@ -57,166 +57,67 @@ export async function getBalance(env: any, scope: string): Promise<{ available: 
   return { available: b.available, frozen: b.frozen, currency: b.currency };
 }
 
-/** 冻结预估额度；超级管理员为铸币方，额度无上限且不做钱包冻结/扣减 */
-export async function hold(
-  c: HandlerCtx,
-  scope: string,
-  amount: number,
-  requestId: string,
-  userRole?: string
-): Promise<{ holdId: string }> {
-  // 超级管理员不占用钱包额度（调用用量仍会通过 settle 写入账本流水）
-  if (userRole === "superadmin") return { holdId: "" };
-  if (amount <= 0) return { holdId: "" };
-  const bal = await getOrCreateBalance(c.env, scope);
-
-  if (bal.available - bal.frozen < amount) {
-    throw new ApiError(402, ErrorCode.INSUFFICIENT_BALANCE, "余额不足，请充值", {
-      available: bal.available,
-      frozen: bal.frozen,
-      required: amount,
-    });
-  }
-
+/** 同一版本同时包含余额与流水；条件创建成功才算提交。 */
+export async function hold(c: HandlerCtx, scope: string, amount: number, requestId: string, userRole?: string): Promise<{ holdId: string }> {
+  if (userRole === "superadmin" || amount <= 0) return { holdId: "" };
   const holdId = uuid();
-  const now = Math.floor(Date.now() / 1000);
-
-  bal.frozen += amount;
-  // 余额写 + 账本单条，同一请求内并行落库
-  await Promise.all([
-    updateBalance(c.env, scope, bal),
-    appendLedgerEntries(c.env, [
-      {
-        id: holdId,
-        scope,
-        type: "hold",
-        amount,
-        balanceAfter: bal.available - bal.frozen,
-        requestId,
-        memo: `hold ${amount.toFixed(6)}`,
-        createdAt: now,
-      },
-    ]),
-  ]);
-
+  await changeWallet(c.env,scope,"hold:"+holdId,bal => {
+    if (bal.available - bal.frozen < amount) throw new ApiError(402,ErrorCode.INSUFFICIENT_BALANCE,"余额不足，请充值");
+    bal.frozen += amount;
+    return [{ id: holdId,scope,type:"hold",amount,balanceAfter:bal.available-bal.frozen,requestId,createdAt:bal.updatedAt }];
+  });
   return { holdId };
 }
 
-/** 结算：按实际费用 capture，并释放剩余冻结 */
-export async function settle(
-  c: HandlerCtx,
-  args: { scope: string; holdId: string; heldAmount: number; actualCost: number; requestId: string; userId: string; apiKeyId?: string; unlimited?: boolean }
-): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
-  const releaseAmount = Math.max(0, args.heldAmount - args.actualCost);
-  // 零费用调用（免费模型）完全跳过余额与账本
-  if (args.unlimited ? releaseAmount <= 0 && args.actualCost <= 0 : args.heldAmount <= 0 && args.actualCost <= 0) {
-    return;
-  }
-
-  const bal = await getOrCreateBalance(c.env, args.scope);
-  const entries: {
-    id: string;
-    scope: string;
-    userId?: string | null;
-    type: "hold" | "capture" | "release" | "topup" | "adjustment" | "refund";
-    amount: number;
-    balanceAfter: number;
-    requestId?: string | null;
-    memo?: string | null;
-    createdAt: number;
-  }[] = [];
-
-  let extraJobs: Promise<unknown>[] = [];
-
-  if (!args.unlimited) {
-    bal.available -= args.actualCost;
-    bal.frozen = Math.max(0, bal.frozen - args.heldAmount);
-    extraJobs.push(updateBalance(c.env, args.scope, bal));
-
-    // 扣费后若余额归零或为负，自动降级为普通用户 (user)
-    if (bal.available <= 0 && args.userId) {
-      const { syncUserVipStatus } = await import("./storage/db");
-      syncUserVipStatus(c.env, args.userId, bal.available).catch(() => {});
+export async function settle(c: HandlerCtx, args: { scope: string; holdId: string; heldAmount: number; actualCost: number; requestId: string; userId: string; apiKeyId?: string; unlimited?: boolean; operationId?: string }): Promise<void> {
+  if (!args.holdId && !args.actualCost && !args.heldAmount) return;
+  const id = args.holdId || args.operationId || uuid();
+  const result = await changeWallet(c.env,args.scope,"close:"+id,bal => {
+    if (!args.unlimited) {
+      bal.available -= args.actualCost;
+      bal.frozen = Math.max(0,bal.frozen-args.heldAmount);
     }
-  }
-
-  // 1. 记 capture（超级管理员虽不占用额度，但仍记录真实用量与费用流水，保证账目清晰）
-  entries.push({
-    id: uuid(),
-    scope: args.scope,
-    userId: args.userId,
-    type: "capture",
-    amount: args.actualCost,
-    balanceAfter: args.unlimited ? 0 : bal.available,
-    requestId: args.requestId,
-    memo: args.unlimited ? `capture ${args.actualCost.toFixed(6)}（超管无限额度，仅记流水）` : `capture ${args.actualCost.toFixed(6)}`,
-    createdAt: now,
+    const common = { scope: args.scope, userId: args.userId, requestId: args.requestId, balanceAfter: bal.available, createdAt: bal.updatedAt };
+    const rows: import("./types").LedgerEntryRecord[] = [{ ...common,id: id+":capture",type:"capture",amount:args.actualCost }];
+    if (!args.unlimited && args.heldAmount > args.actualCost) rows.push({ ...common,id:id+":release",type:"release",amount:args.heldAmount-args.actualCost });
+    return rows;
   });
-
-  // 2. 记 release 差额
-  if (releaseAmount > 0) {
-    entries.push({
-      id: uuid(),
-      scope: args.scope,
-      userId: args.userId,
-      type: "release",
-      amount: releaseAmount,
-      balanceAfter: bal.available,
-      requestId: args.requestId,
-      memo: `release ${releaseAmount.toFixed(6)}`,
-      createdAt: now,
-    });
+  if (!args.unlimited && result.balance.available <= 0 && args.userId) {
+    const { syncUserVipStatus } = await import("./storage/db");
+    await syncUserVipStatus(c.env,args.userId,result.balance.available);
   }
-
-  // 3. 更新 key 的 spentUsd（请求内内存可见，收尾随用量批量落库）
-  if (args.apiKeyId && args.actualCost > 0) {
-    touchApiKeyUsage(c.env, args.apiKeyId, { spentDelta: args.actualCost });
-  }
-
-  await Promise.all([...extraJobs, appendLedgerEntries(c.env, entries)]);
+  if (args.apiKeyId && args.actualCost > 0) touchApiKeyUsage(c.env,args.apiKeyId,{ spentDelta:args.actualCost, operationId:id });
 }
 
-/** 请求失败时全额解冻 */
-export async function releaseHold(c: HandlerCtx, scope: string, holdId: string, heldAmount: number, requestId: string): Promise<void> {
+export async function releaseHold(c: HandlerCtx,scope: string,holdId: string,heldAmount: number,requestId: string): Promise<void> {
   if (!holdId || heldAmount <= 0) return;
-  const now = Math.floor(Date.now() / 1000);
-  const bal = await getOrCreateBalance(c.env, scope);
-  bal.frozen = Math.max(0, bal.frozen - heldAmount);
-
-  await Promise.all([
-    updateBalance(c.env, scope, bal),
-    appendLedgerEntries(c.env, [
-      {
-        id: uuid(),
-        scope,
-        type: "release",
-        amount: heldAmount,
-        balanceAfter: bal.available - bal.frozen,
-        requestId,
-        memo: `release on failure ${heldAmount.toFixed(6)}`,
-        createdAt: now,
-      },
-    ]),
-  ]);
+  await changeWallet(c.env,scope,"close:"+holdId,bal => {
+    bal.frozen = Math.max(0,bal.frozen-heldAmount);
+    return [{ id:holdId+":release",scope,type:"release",amount:heldAmount,balanceAfter:bal.available-bal.frozen,requestId,createdAt:bal.updatedAt }];
+  });
 }
 
-/** 充值/调整（管理员或支付回调调用）：立即落库，跨请求立刻可见 */
-export async function topup(c: HandlerCtx, scope: string, amount: number, memo: string): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
-  const bal = await getOrCreateBalance(c.env, scope);
-  bal.available += amount;
-  await updateBalance(c.env, scope, bal);
+export async function topup(c: HandlerCtx,scope: string,amount: number,memo: string,operationId = uuid(), requireFunds = false): Promise<void> {
+  await changeWallet(c.env,scope,"topup:"+operationId,bal => {
+    if (requireFunds && bal.available-bal.frozen < -amount) throw new ApiError(402,ErrorCode.INSUFFICIENT_BALANCE,"可转出余额不足");
+    bal.available += amount;
+    return [{ id:operationId,scope,type:amount >= 0 ? "topup" : "adjustment",amount,balanceAfter:bal.available,memo,createdAt:bal.updatedAt }];
+  });
+}
 
-  await appendLedgerEntries(c.env, [
-    {
-      id: uuid(),
-      scope,
-      type: amount >= 0 ? "topup" : "adjustment",
-      amount,
-      balanceAfter: bal.available,
-      memo,
-      createdAt: now,
-    },
-  ]);
+/** Each leg can resume after a function restart. An operation ID cannot be reused for a different transfer. */
+export async function transferCredit(c: HandlerCtx, input: { id: string; actor: string; from: string; to: string; amount: number; memo: string }) {
+  const { id, actor, from, to, amount, memo } = input;
+  if (!/^[a-zA-Z0-9_-]{12,80}$/.test(id) || !Number.isFinite(amount) || amount === 0 || from === to) {
+    throw new ApiError(400, ErrorCode.BAD_REQUEST, "充值参数或业务编号无效");
+  }
+  const key = "transfer:" + actor + ":" + id;
+  const store = getBlobStore(c.env);
+  if (!(await createOnce(store,key,{ from, to, amount, memo }))) {
+    const saved = await store.get(key,{type:"json",consistency:"strong"});
+    if (!saved || saved.from !== from || saved.to !== to || saved.amount !== amount)
+      throw new ApiError(409,ErrorCode.BAD_REQUEST,"该业务编号已绑定其他转账");
+  }
+  if (amount > 0) await topup(c,from,-amount,"转出至 " + to,key + ":debit",from !== "system:mint");
+  await topup(c,to,amount,memo,key + ":credit");
 }

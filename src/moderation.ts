@@ -29,7 +29,7 @@ export async function moderate(
   }
 
   // 2) 外部审核 API（可选）
-  const moderationUrl = typeof c.env.MODERATION_API_URL === "string" ? c.env.MODERATION_API_URL : undefined;
+  const moderationUrl = c.env.MODERATION_API_URL || (s as PlatformSettings & { MODERATION_API_URL?: string }).MODERATION_API_URL;
   if (moderationUrl) {
     try {
       const resp = await fetch(moderationUrl, {

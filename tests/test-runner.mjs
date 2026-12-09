@@ -8,6 +8,7 @@ const env = {
   ENCRYPTION_KEY: "test-encryption-key-32bytes-secret-rand",
   SESSION_SECRET: "test-session-key-32bytes-secret-rand",
   USE_MEMORY_STORE: "1",
+  ADMIN_BOOTSTRAP_TOKEN: "fixture-install-token",
 };
 
 let passed = 0;
@@ -68,6 +69,7 @@ let adminUserId = "";
     headers: { "content-type": "application/json" },
     body: {
       email: "admin@edgerelay.test",
+      bootstrapToken: env.ADMIN_BOOTSTRAP_TOKEN,
       password: "StrongPassword123!",
       tosAccepted: true,
       privacyAccepted: true,
@@ -205,7 +207,7 @@ let apiKeyId = "";
     },
     body: {
       action: "topup",
-      payload: { scope: `user:${adminUserId}`, amount: 100 },
+      payload: { scope: `user:${adminUserId}`, amount: 100, operationId: "fixture-admin-credit" },
     },
   });
   assert(topupRes.status === 200, "管理员充值 action HTTP 200");
@@ -480,19 +482,8 @@ let apiKeyId = "";
 
 // 9. 超级管理员仪表盘回归：superadmin 必须能读取管理员用量接口
 {
-  const regRes = await request("/api/auth/register", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: {
-      email: "hackerxiaow@gmail.com",
-      password: "StrongPassword123!",
-      tosAccepted: true,
-      privacyAccepted: true,
-    },
-  });
-  assert(regRes.status === 200 || regRes.status === 201, "创始人账号注册 HTTP 200/201");
-  const suCookie = (regRes.headers.get("set-cookie") || "").split(";")[0];
-  assert(suCookie.includes("gw_session="), "创始人账号颁发 gw_session Cookie");
+  // 权限来自数据库角色；该管理员是本次测试在初始化阶段建立的。
+  const suCookie = adminCookie;
 
   const statsRes = await request("/api/admin/stats", { headers: { cookie: suCookie } });
   assert(statsRes.status === 200, "superadmin 读取 /api/admin/stats HTTP 200");

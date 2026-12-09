@@ -213,6 +213,8 @@ export interface UserRecord {
   avatarUrl?: string;
   inviteCode?: string;
   invitedBy?: string;
+  signupRewards?: { self: number; inviter: number; paid?: boolean };
+  emailVerifiedAt?: number;
   tosAcceptedAt?: number;
   privacyAcceptedAt?: number;
   stepUpUntil?: number;

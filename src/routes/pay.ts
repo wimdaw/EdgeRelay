@@ -114,8 +114,10 @@ payRouter.post("/epay/create", async (c) => {
     }
 
     const key = await decryptSecret(c.env, s.epayKeyEnc!);
-    const origin = new URL(c.req.url).origin;
-    const outTradeNo = `R${Date.now()}${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const configured = new URL(String(c.env.PUBLIC_BASE_URL || "https://relay.own.cloudns.nz"));
+    if (configured.protocol !== "https:" || configured.username || configured.password) throw new Error("PUBLIC_BASE_URL must be a public HTTPS origin");
+    const origin = configured.origin;
+    const outTradeNo = "R" + crypto.randomUUID().replace(/-/g,"").toUpperCase();
 
     // 先落单再下单：回调可能比响应先到，订单必须已存在
     const order: OrderRecord = {
@@ -155,8 +157,7 @@ payRouter.post("/epay/create", async (c) => {
         throw new ApiError(502, ErrorCode.INTERNAL, `支付网关返回非 JSON：${raw.slice(0, 120)}`);
       }
     } catch (err) {
-      // 下单失败要把悬挂订单清掉，否则会留下永远 pending 的单
-      await getKV(c.env).delete(ORDER_PREFIX + outTradeNo).catch(() => {});
+      // 超时/断线不能证明网关未受理。保留有 TTL 的订单，让后续已签名通知仍可入账。
       if (err instanceof ApiError) throw err;
       throw new ApiError(502, ErrorCode.INTERNAL, `支付网关不可达：${(err as Error).message}`);
     }
@@ -215,20 +216,9 @@ payRouter.get("/epay/notify", async (c) => {
     // 幂等：已入账直接回 success，避免平台重试导致重复加款
     if (order.status === "paid") return text("success");
 
-    // 先抢占再入账：并发重试时后到的一笔会读到 paid 而直接返回，
-    // 入账失败则回滚成 pending 让平台重试可以继续
-    await writeOrder(c.env, { ...order, status: "paid", paidAt: Math.floor(Date.now() / 1000), tradeNo: String(query.trade_no || "") });
-    try {
-      await topup(
-        hCtx,
-        `user:${order.userId}`,
-        order.amount,
-        `易支付充值 ${order.outTradeNo}（平台单号 ${String(query.trade_no || "-")}）`
-      );
-    } catch (err) {
-      await writeOrder(c.env, order).catch(() => {});
-      return text("fail");
-    }
+    // 先按唯一订单号记账；如果记录 paid 前中断，重试会找到同一笔钱包流水。
+    await topup(hCtx, "user:" + order.userId, order.amount, "易支付充值 " + order.outTradeNo, "epay:" + order.outTradeNo);
+    await writeOrder(c.env, { ...order, status: "paid", paidAt: Math.floor(Date.now()/1000), tradeNo: String(query.trade_no || "") });
 
     // 余额 > 0 自动升 VIP，与卡密兑换保持一致
     try {

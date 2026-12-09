@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL,fileURLToPath } from "node:url";
+import { build } from "esbuild";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const tmp = await fs.mkdtemp(path.join(root,"tests",".integrity-"));
+try {
+  const outfile = path.join(tmp,"fixture.mjs");
+  await build({stdin:{resolveDir:root,contents:`
+    export {default as app} from "./src/index";
+    export * as db from "./src/storage/db";
+    export * as billing from "./src/billing";
+    export * as backups from "./src/backup";
+    export * as storage from "./src/storage/blob-store";
+    export * as settings from "./src/admin-settings";
+    export * as money from "./src/routes/pay";
+    export * as secrets from "./src/crypto";
+    export * as access from "./src/api-auth";
+    export { publicIPv4 } from "./src/public-probe";
+    export { getUserSummary } from "./src/storage/user-summary";
+  `},platform:"node",target:"node20",bundle:true,format:"esm",outfile,external:["@edgeone/pages-blob","wreq-js","@wreq-js/binding-linux-x64-gnu"],banner:{js:"import {createRequire} from 'node:module';const require=createRequire(import.meta.url);"}});
+  const {app,db,billing,backups,storage,settings,money,secrets,access,publicIPv4,getUserSummary} = await import(pathToFileURL(outfile).href);
+  const env={USE_MEMORY_STORE:"1",ENCRYPTION_KEY:"fixture-encryption-secret",SESSION_SECRET:"fixture-cookie-secret",ADMIN_BOOTSTRAP_TOKEN:"fixture-install",PUBLIC_BASE_URL:"https://site.example.test"};
+  const c={env}; const kv=storage.getKV(env),store=storage.getBlobStore(env);
+  const req=(route,init={})=>app.request(route,init,env);
+  const post=(route,data,cookie)=>req(route,{method:"POST",headers:{"content-type":"application/json",...(cookie?{cookie}:{})},body:JSON.stringify(data)});
+  const cookie=r=>r.headers.get("set-cookie").split(";")[0];
+  const user=(email)=>({email,password:"Strong-Fixture-Password",tosAccepted:true,privacyAccepted:true});
+  assert.deepEqual(settings.editableSettings({password:"placeholder",smtpPassEnc:"placeholder",defaultRpm:17}),{defaultRpm:17});
+  assert.deepEqual(settings.adminAuditMeta({refreshToken:"placeholder",keys:["placeholder"],enabled:true}),{enabled:true});
+  assert.equal(settings.visibleAuditMeta("admin.oauth_add_account", JSON.stringify({enabled:true,refreshToken:"placeholder"})), '{"enabled":true}');
+  assert.equal(publicIPv4("127.0.0.1"),false);assert.equal(publicIPv4("10.0.0.1"),false);assert.equal(publicIPv4("1.1.1.1"),true);
+  assert.throws(()=>access.assertKeyIp({ipWhitelist:'["192.0.2.1"]'},"192.0.2.2"));
+  const fresh=await (await req("/api/site")).json();assert.equal(fresh.bootstrapRequired,true);assert.equal(fresh.emailVerificationRequired,false);
+  const first=await post("/api/auth/register",{...user("owner@example.test"),bootstrapToken:env.ADMIN_BOOTSTRAP_TOKEN});assert.equal(first.status,201);
+  const admin=cookie(first);const owner=(await first.json()).id;
+  await db.updateSettings(env,{requireEmailVerification:false,inviteRegisterReward:1,inviteRewardAmount:3});
+  const i=await (await req("/api/invite/me",{headers:{cookie:admin}})).json();
+  const friend=await post("/api/auth/register",{...user("friend@example.test"),inviteCode:i.inviteCode});assert.equal(friend.status,201);
+  const uid=(await friend.json()).id;
+  assert.equal((await db.getUserById(env,uid)).invitedBy,owner);
+  assert.equal((await billing.getBalance(env,"user:"+owner)).available,3);
+  const registered=await (await req("/api/invite/me",{headers:{cookie:admin}})).json();assert.equal(registered.totalReward,3);
+  const wallet="user:fixture-wallet";
+  await Promise.all([billing.topup(c,wallet,20,"A","a"),billing.topup(c,wallet,30,"B","b"),billing.topup(c,wallet,20,"A","a")]);
+  assert.equal((await billing.getBalance(env,wallet)).available,50);
+  const setJSON=store.setJSON.bind(store);let injected=false;
+  store.setJSON=async(k,...args)=>{if(!injected&&k.startsWith("wallet:")&&k.endsWith(":head")){injected=true;throw Error("simulated checkpoint failure")}return setJSON(k,...args)};
+  await assert.rejects(billing.topup(c,wallet,5,"C","c"));store.setJSON=setJSON;
+  await billing.topup(c,wallet,5,"C","c");assert.equal((await billing.getBalance(env,wallet)).available,55);
+  assert.equal((await db.getLedgerEntries(env,wallet)).length,3);
+  const held=await billing.hold(c,wallet,12,"request");
+  const args={scope:wallet,holdId:held.holdId,heldAmount:12,actualCost:8,requestId:"request",userId:"fixture-wallet"};
+  await Promise.all([billing.settle(c,args),billing.settle(c,args)]);
+  assert.deepEqual(await billing.getBalance(env,wallet),{available:47,frozen:0,currency:"CNY"});
+
+  const transfer={id:"fixture-transfer-0001",actor:"finance-test",from:wallet,to:"user:recipient",amount:7,memo:"test credit"};
+  let interrupted=false;
+  store.setJSON=async(k,...args)=>{if(!interrupted&&k.startsWith("wallet:v2:user%3Arecipient:")&&k.includes(":v:")){interrupted=true;throw Error("simulated credit leg interruption")}return setJSON(k,...args)};
+  await assert.rejects(billing.transferCredit(c,transfer));store.setJSON=setJSON;
+  await Promise.all([billing.transferCredit(c,transfer),billing.transferCredit(c,transfer)]);
+  assert.equal((await billing.getBalance(env,wallet)).available,40);
+  assert.equal((await billing.getBalance(env,transfer.to)).available,7);
+
+  const now=Math.floor(Date.now()/1000),today=new Date().toISOString().slice(0,10);
+  for(let n=0;n<201;n++)await db.addUsageRecord(env,{id:"u"+n,requestId:"r"+n,userId:uid,publicModel:"demo",status:"success",httpStatus:200,promptTokens:2,completionTokens:1,costUsd:0,createdAt:now});
+  assert.equal((await getUserSummary(env,uid,today)).requests,201);
+  assert.equal((await db.getUserUsageRecords(env,uid,today)).length,200);
+  const order={outTradeNo:"fixture-order",amount:2,userId:uid,channel:"alipay",createdAt:now,status:"pending"};
+  await kv.put("epay:order:"+order.outTradeNo,JSON.stringify(order),{expirationTtl:3600});
+  await kv.put("video:task:fixture","{}",{expirationTtl:3600});await kv.put("emailcode:fixture","placeholder",{expirationTtl:60});
+  const backup=await backups.buildBackup(env);assert.equal(backup.version,2);
+  assert(backup.entries.some(x=>x.key.includes("epay%3Aorder")));assert(backup.entries.some(x=>x.key.includes("video%3Atask")));assert(!backup.entries.some(x=>x.key.includes("emailcode")));
+  await backups.restoreBackupData(env,backup);assert(await kv.get("epay:order:"+order.outTradeNo));assert(await kv.get("video:task:fixture"));
+  const key="fixture-merchant";await db.updateSettings(env,{epayPid:"1",epayKeyEnc:await secrets.encryptSecret(env,key)});
+  const fields={pid:"1",trade_status:"TRADE_SUCCESS",out_trade_no:order.outTradeNo,money:"2.00",trade_no:"test-trade"};
+  const url="/api/pay/epay/notify?"+new URLSearchParams({...fields,sign:money.buildEpaySign(fields,key)});
+  const before=(await billing.getBalance(env,"user:"+uid)).available;
+  const results=await Promise.all([req(url),req(url)]);for(const r of results)assert.equal(await r.text(),"success");
+  assert.equal((await billing.getBalance(env,"user:"+uid)).available,before+2);
+  await db.updateSettings(env,{oauthGithubEnabled:true,oauthGithubClientId:"fixture-client",oauthGithubSecretEnc:await secrets.encryptSecret(env,"fixture-client-secret")});
+  const o=await req("/api/auth/oauth?provider=github&consent=1");assert.equal(o.status,302);
+  const dest=new URL(o.headers.get("location"));assert.equal(dest.origin,"https://github.com");assert.equal(dest.searchParams.get("code_challenge_method"),"S256");
+  const original=globalThis.fetch;
+  try{
+    globalThis.fetch=async input=>{const url=String(input);if(url==="https://github.com/login/oauth/access_token")return Response.json({access_token:"fixture"});if(url==="https://api.github.com/user/emails")return Response.json([{email:"social@example.test",primary:true,verified:true}]);throw Error("unexpected remote URL in fixture")};
+    const cb=await req("/api/auth/oauth?provider=github&callback=1&code=test&state="+dest.searchParams.get("state"),{headers:{cookie:cookie(o)}});
+    assert.equal(cb.status,302);assert.equal(cb.headers.get("location"),"/dashboard");assert((await db.getUserByEmail(env,"social@example.test")).emailVerifiedAt);
+  }finally{globalThis.fetch=original}
+  console.log("PASS EdgeOne integrity: policy, bootstrap, referral, parallel wallet, interrupted commit, settlement, usage, backup restore, payment retries and OAuth");
+} finally { await fs.rm(tmp,{recursive:true,force:true}); }

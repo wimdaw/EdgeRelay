@@ -5,20 +5,29 @@
  * Bearer sk-gw-* → 哈希查库 → 状态/过期/额度 → IP 白名单 → 记录 lastUsedAt
  * 返回限流所需的默认配额（RPM / TPM / 并发）。
  */
-import type { Env } from "./types";
+import type { Env, ApiKeyRecord } from "./types";
 import { clientIp } from "./auth";
 import { ApiError, ErrorCode } from "./errors";
 import { getSettings } from "./settings";
-import { sha256Hex } from "./crypto";
-import { getApiKeyByHash, touchApiKeyUsage } from "./storage/db";
+import { claimSignatureNonce } from "./ratelimit";
+import { hmacHex, timingSafeEqualHex, sha256Hex } from "./crypto";
+import { getApiKeyByHash, getBlobStore, touchApiKeyUsage } from "./storage/db";
 
 export type ApiKeyAuth = {
   keyId: string;
   userId: string;
-  row: { modelWhitelist?: string | null };
+  row: ApiKeyRecord;
   limits: { rpm: number; tpm: number; concurrency: number };
   ip: string;
 };
+
+export function assertKeyIp(row: { ipWhitelist?: string | null }, ip: string): void {
+  if (!row.ipWhitelist) return;
+  let list: unknown;
+  try { list = JSON.parse(row.ipWhitelist); } catch { /* fail closed */ }
+  if (!Array.isArray(list) || !list.every(v => typeof v === "string") || (list.length && (ip === "unknown" || !list.includes(ip))))
+    throw new ApiError(403, ErrorCode.FORBIDDEN, "来源 IP 不在白名单内");
+}
 
 export async function authenticateSkGwKey(c: any): Promise<ApiKeyAuth> {
   const env = c.env as Env;
@@ -44,15 +53,21 @@ export async function authenticateSkGwKey(c: any): Promise<ApiKeyAuth> {
     json: () => c.req.json(),
   });
 
-  if (row.ipWhitelist) {
-    try {
-      const list = JSON.parse(row.ipWhitelist) as string[];
-      if (list.length && !list.includes(ip)) {
-        throw new ApiError(403, ErrorCode.FORBIDDEN, `来源 IP ${ip} 不在白名单内`);
-      }
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-    }
+  assertKeyIp(row, ip);
+  const owner = await getBlobStore(env).get("user:" + row.userId, { type: "json", consistency: "strong" });
+  if (!owner || owner.status !== "active") throw new ApiError(403, ErrorCode.FORBIDDEN, "账户不可用");
+  if (row.requiresSigning) {
+    const ts = c.req.header("x-timestamp") || "";
+    const sig = (c.req.header("x-signature") || "").toLowerCase();
+    if (!/^\d{10}$/.test(ts) || Math.abs(nowSec - Number(ts)) > 300 || !/^[0-9a-f]{64}$/.test(sig))
+      throw new ApiError(401, ErrorCode.SIGNATURE_INVALID, "缺少有效的请求签名或时间戳");
+    const u = new URL(c.req.url);
+    if (!c.req.raw?.clone) throw new ApiError(401, ErrorCode.SIGNATURE_INVALID, "当前入口不支持已签名请求");
+    const digest = await sha256Hex(await c.req.raw.clone().text());
+    const canonical = [ts, c.req.method.toUpperCase(), u.pathname + u.search, digest].join("\n");
+    const expected = await hmacHex(am[1], canonical);
+    if (!(await timingSafeEqualHex(expected, sig)) || !(await claimSignatureNonce(env, sig, ts)))
+      throw new ApiError(401, ErrorCode.SIGNATURE_INVALID, "请求签名无效或已使用");
   }
 
   touchApiKeyUsage(env, row.id, { lastUsedAt: nowSec });
@@ -81,5 +96,6 @@ export function assertModelAllowed(row: { modelWhitelist?: string | null }, publ
     }
   } catch (err) {
     if (err instanceof ApiError) throw err;
+    throw new ApiError(403, ErrorCode.MODEL_NOT_ALLOWED, "Key 模型白名单配置无效");
   }
 }

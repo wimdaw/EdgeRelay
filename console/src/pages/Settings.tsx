@@ -3,8 +3,8 @@ import { adminAction, adminActionStepUp, api, type PlatformSettings, type SiteIn
 import { Button, Card, Field, Input, Select, useToast } from "../components/ui";
 import Announcements from "./Announcements";
 
-type SmtpCfg = { enabled: boolean; host: string; port: number; username: string; from: string; passwordSet: boolean };
-type OAuthCfg = { github: { enabled: boolean; clientId: string; secretSet: boolean }; google: { enabled: boolean; clientId: string; secretSet: boolean } };
+type SmtpCfg = { enabled: boolean; host: string; port: number; username: string; from: string; hasPassword: boolean };
+type OAuthCfg = { github: { enabled: boolean; clientId: string; hasSecret: boolean }; google: { enabled: boolean; clientId: string; hasSecret: boolean } };
 type EpayCfg = { enabled: boolean; gateway: string; pid: string; hasKey: boolean; channels: string[]; minAmount: number; maxAmount: number; productName: string };
 type EgressCfg = { hasToken: boolean };
 
@@ -248,7 +248,7 @@ export default function Settings() {
                   canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
                   canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
                   await adminAction("upsert_site_logo", { dataBase64: canvas.toDataURL("image/png") });
-                  toast("Logo 已更新（R2 存储）"); location.reload();
+                  toast("Logo 已更新"); location.reload();
                 } catch (err) { toast((err as Error).message, "err"); }
               }} />
             </label>
@@ -273,12 +273,12 @@ export default function Settings() {
               <Field label="SMTP 主机"><Input value={smtp.host} onChange={(e) => setSmtp({ ...smtp, host: e.target.value })} placeholder="smtp.example.com" /></Field>
               <Field label="端口（465=TLS / 587=STARTTLS）"><Input type="number" value={String(smtp.port)} onChange={(e) => setSmtp({ ...smtp, port: +e.target.value || 465 })} placeholder="推荐 587" /></Field>
               <Field label="用户名（完整邮箱地址）"><Input value={smtp.username} onChange={(e) => setSmtp({ ...smtp, username: e.target.value })} placeholder="mail@collegehub.cn" /></Field>
-              <Field label={`密码${smtp.passwordSet ? "（已设置，留空保持不变）" : ""}`}><Input type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} /></Field>
+              <Field label={`密码${smtp.hasPassword ? "（已设置，留空保持不变）" : ""}`}><Input type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} /></Field>
             </div>
             <Field label="发件人地址（From）"><Input value={smtp.from} onChange={(e) => setSmtp({ ...smtp, from: e.target.value })} placeholder="noreply@example.com" /></Field>
             <div><Button onClick={async () => {
               try {
-                await adminAction("set_smtp", { enabled: smtp.enabled, host: smtp.host, port: smtp.port, username: smtp.username, from: smtp.from, ...(smtpPass ? { password: smtpPass } : {}) });
+                await adminAction("set_smtp", { enabled: smtp.enabled, host: smtp.host, port: smtp.port, username: smtp.username, from: smtp.from, ...(smtpPass ? { smtpPassword: smtpPass } : {}) });
                 toast("SMTP 配置已保存（密码加密存储）"); setSmtpPass("");
               } catch (err) { toast((err as Error).message, "err"); }
             }}>保存 SMTP 配置</Button></div>
@@ -342,7 +342,7 @@ export default function Settings() {
                 </label>
                 <div className="grid gap-2.5">
                   <Field label="Client ID"><Input value={oauth[p].clientId} onChange={(e) => setOauth({ ...oauth, [p]: { ...oauth[p], clientId: e.target.value } })} /></Field>
-                  <Field label={`Client Secret${oauth[p].secretSet ? "（已设置，留空保持不变）" : ""}`}>
+                  <Field label={`Client Secret${oauth[p].hasSecret ? "（已设置，留空保持不变）" : ""}`}>
                     <Input type="password" value={p === "github" ? oauthSecrets.gh : oauthSecrets.gg}
                       onChange={(e) => setOauthSecrets({ ...oauthSecrets, [p === "github" ? "gh" : "gg"]: e.target.value })} />
                   </Field>
@@ -353,10 +353,8 @@ export default function Settings() {
             <div><Button onClick={async () => {
               try {
                 await adminAction("set_oauth", {
-                  githubEnabled: oauth.github.enabled, googleEnabled: oauth.google.enabled,
-                  githubClientId: oauth.github.clientId, googleClientId: oauth.google.clientId,
-                  ...(oauthSecrets.gh ? { githubClientSecret: oauthSecrets.gh } : {}),
-                  ...(oauthSecrets.gg ? { googleClientSecret: oauthSecrets.gg } : {}),
+                  github: { ...oauth.github, clientSecret: oauthSecrets.gh || undefined },
+                  google: { ...oauth.google, clientSecret: oauthSecrets.gg || undefined },
                 });
                 toast("OAuth 配置已保存"); setOauthSecrets({ gh: "", gg: "" });
               } catch (err) { toast((err as Error).message, "err"); }

@@ -1,3 +1,4 @@
+import { requireSecret } from "./secrets";
 /**
  * 密码学工具（WebCrypto 标准，EdgeOne / Node 20+ 兼容）
  *  - API Key：明文只在创建响应中出现一次，库中仅存 SHA-256
@@ -91,7 +92,7 @@ function hexToBuf(hex: string): Uint8Array {
 let cachedAes: { secret: string; key: Promise<CryptoKey> } | null = null;
 
 async function aesKey(env: Env): Promise<CryptoKey> {
-  const secret = String(env.ENCRYPTION_KEY || "edgerelay-default-encryption-secret-32b");
+  const secret = requireSecret(env, "ENCRYPTION_KEY");
   if (cachedAes && cachedAes.secret === secret) return cachedAes.key;
   const key = crypto.subtle
     .digest("SHA-256", enc.encode(secret))

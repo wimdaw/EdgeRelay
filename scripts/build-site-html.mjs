@@ -47,7 +47,8 @@ try {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const fetched = await res.json();
   if (!fetched?.siteName) throw new Error("invalid site payload");
-  site = { ...DEFAULT_SITE, ...fetched };
+  const allowed = [...Object.keys(DEFAULT_SITE), "bootstrapRequired", "emailVerificationRequired", "payment"];
+  site = { ...DEFAULT_SITE, ...Object.fromEntries(allowed.filter(k => Object.hasOwn(fetched, k)).map(k => [k, fetched[k]])) };
   console.log(`[build-site-html] 已读取线上站点信息：${site.siteName}`);
 } catch (e) {
   console.warn(`[build-site-html] 获取线上站点信息失败，使用 Relay 默认品牌：${e.message}`);

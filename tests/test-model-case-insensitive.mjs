@@ -134,7 +134,7 @@ export async function setProviders() {}
 export async function setModels() {}
 export async function readKeyHealth() { return {}; }
 export async function getOrCreateBalance() { return { available: 0, frozen: 0, currency: "CNY" }; }
-export async function updateBalance() {}
+export async function changeWallet() {}
 export async function appendLedgerEntries() {}
 export async function touchApiKeyUsage() {}
 `;

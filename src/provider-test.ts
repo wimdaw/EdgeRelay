@@ -5,6 +5,8 @@
  *  - 成功判定：HTTP 2xx；返回延迟与模型目录数量（仅参考，不落库）
  *  - 鉴权失败（401/403）直接返回，不回退候选路径——说明网络可达、密钥有问题
  */
+import { probeHttps } from "./public-probe";
+
 export type ConnectivityResult = {
   ok: boolean;
   status: number;
@@ -32,10 +34,7 @@ export async function testUpstreamConnectivity(
   for (const url of candidates) {
     const started = Date.now();
     try {
-      const res = await fetch(url, {
-        headers: { ...authHeaders, accept: "application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const res = await probeHttps(url, { ...authHeaders, accept: "application/json" }, timeoutMs);
       const latencyMs = Date.now() - started;
       const text = await res.text().catch(() => "");
 

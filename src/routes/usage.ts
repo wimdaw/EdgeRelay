@@ -6,7 +6,8 @@ import type { Env, HandlerCtx } from "../types";
 import { requireUser } from "../auth";
 import { errorResponse } from "../errors";
 import { json } from "../settings";
-import { getDailyUsage, getUserUsageRecords } from "../storage/db";
+import { getUserSummary } from "../storage/user-summary";
+import { getUserUsageRecords } from "../storage/db";
 
 export const usageRouter = new Hono<{ Bindings: Env }>();
 
@@ -16,29 +17,10 @@ usageRouter.get("/summary", async (c) => {
   try {
     const user = await requireUser(hCtx);
     const today = new Date().toISOString().slice(0, 10);
-    const records = await getUserUsageRecords(c.env, user.id, today);
-
-    const totalN = records.length;
-    const successN = records.filter((r) => r.status === "success").length;
+    const s = await getUserSummary(c.env,user.id,today);
+    const { requests: totalN, success: successN, prompt: pt, completion: ct, cost } = s;
     const errorN = totalN - successN;
-    const pt = records.reduce((a, r) => a + (r.promptTokens || 0), 0);
-    const ct = records.reduce((a, r) => a + (r.completionTokens || 0), 0);
-    const cost = records.reduce((a, r) => a + (r.costUsd || 0), 0);
-
-    const byModelMap: Record<string, { n: number; cost: number }> = {};
-    for (const r of records) {
-      const m = r.publicModel || "unknown";
-      byModelMap[m] = byModelMap[m] || { n: 0, cost: 0 };
-      byModelMap[m].n += 1;
-      byModelMap[m].cost += r.costUsd || 0;
-    }
-
-    const byModelList = Object.entries(byModelMap).map(([public_model, data]) => ({
-      public_model,
-      n: data.n,
-      cost: data.cost,
-    }));
-
+    const byModelList = Object.entries(s.byModel).map(([public_model,v]) => ({public_model,...v}));
     return json({
       requests: totalN,
       errorRate: totalN ? +(errorN / totalN).toFixed(4) : 0,
@@ -68,15 +50,9 @@ usageRouter.get("/trend", async (c) => {
 
     // 各天数据并发读取：7/14/30 天分别从 N 轮串行降为 1 轮
     const dates = Array.from({ length: days }, (_, i) => new Date(now - (days - 1 - i) * 86400 * 1000).toISOString().slice(0, 10));
-    const allRecords = await Promise.all(dates.map((d) => getUserUsageRecords(c.env, user.id, d)));
-
-    const points = dates.map((d, idx) => {
-      const records = allRecords[idx]!;
-      const requests = records.length;
-      const tokens = records.reduce((a, r) => a + (r.promptTokens || 0) + (r.completionTokens || 0), 0);
-      const errors = records.filter((r) => r.status !== "success").length;
-      const cost = records.reduce((a, r) => a + (r.costUsd || 0), 0);
-      return { date: d, requests, tokens, errors, cost };
+    const totals = await Promise.all(dates.map(d => getUserSummary(c.env,user.id,d)));
+    const points = dates.map((date,i) => {
+      const s = totals[i]; return { date,requests:s.requests,tokens:s.prompt+s.completion,errors:s.requests-s.success,cost:s.cost };
     });
 
     return json({ days, points });

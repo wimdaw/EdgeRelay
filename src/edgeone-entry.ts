@@ -25,16 +25,7 @@ import app from "./index";
 export async function onRequest(context: any) {
   const incoming: Request = context.request;
 
-  // 诊断：记录本次调用上下文中可用的能力（waitUntil 等），供 /health 探针读取
-  const ctx: any = context || {};
-  const g: any = globalThis as any;
-  g.__EO_CTX_KEYS = Object.keys(ctx);
-  g.__EO_CTX_WAITUNTIL = typeof ctx.waitUntil === "function";
-  g.__EO_CTX_ENV_KEYS = Object.keys(ctx.env || {});
-
   const env = {
-    ENCRYPTION_KEY: process.env.ENCRYPTION_KEY || "edgerelay-default-encryption-secret-32b",
-    SESSION_SECRET: process.env.SESSION_SECRET || "edgerelay-default-session-secret-32b",
     ...process.env,
     ...(context?.env || {}),
   };
@@ -42,13 +33,15 @@ export async function onRequest(context: any) {
   const method = (incoming.method || "GET").toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
 
-  let request = incoming;
+  const headers = new Headers(incoming.headers);
+  if (typeof context.clientIp === "string" && context.clientIp) headers.set("eo-connecting-ip", context.clientIp);
+  let request = hasBody ? incoming : new Request(incoming.url, { method, headers });
   if (hasBody) {
     try {
       const buf = await incoming.arrayBuffer();
       request = new Request(incoming.url, {
         method,
-        headers: incoming.headers,
+        headers,
         body: buf.byteLength > 0 ? buf : undefined,
       });
     } catch (err: any) {

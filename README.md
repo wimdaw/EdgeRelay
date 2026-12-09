@@ -250,3 +250,8 @@ npm run build:bundle                    # 云函数打包
 | `/api/admin/usage/trend`| GET | 用量图表数据走势 |
 | `/api/site` | GET | 动态站点信息与 SEO 配置 |
 | `/*` | GET | SPA 页面与静态资源分发 |
+
+### EdgeOne API Key 请求签名
+只对开启「强制签名」的 Key 生效。时间戳为 Unix 秒（±300 秒）。将时间戳、HTTP 大写方法、原始路径及查询串、UTF-8 原始请求体的 SHA-256 小写十六进制值用换行符连接，用 API Key 明文作密钥计算 HMAC-SHA256 小写十六进制。分别放入 `X-Timestamp` 和 `X-Signature`。同一签名不可重用；操练场请选择非签名 Key。
+
+首次空库安装必须配置一次性的 `ADMIN_BOOTSTRAP_TOKEN`，在注册页填写；已有管理员的站点不需要。生产必须提供原有有效的 `ENCRYPTION_KEY`、`SESSION_SECRET`，Blob 使用平台身份或项目 ID 与密钥变量；不要把密钥写入代码。支付与站点 OAuth 使用可信的 `PUBLIC_BASE_URL`（此分支默认生产域），自建实例请设为自己的 HTTPS 源站地址。

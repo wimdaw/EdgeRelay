@@ -1,3 +1,4 @@
+import { requireSecret } from "../secrets";
 /**
  * 用户资料路由 /api/user/profile
  */
@@ -114,7 +115,7 @@ profileRouter.put("/", async (c) => {
       userAgent: c.req.header("user-agent"),
     });
 
-    const secret = String(c.env.SESSION_SECRET || "edgerelay-default-session-secret-32b");
+    const secret = requireSecret(c.env, "SESSION_SECRET");
     return await sessionCookie(json({ ok: true, message: "密码已更新" }), secret, sid, maxAge);
   } catch (err) {
     return errorResponse(hCtx, err);

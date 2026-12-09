@@ -16,6 +16,8 @@ export default function Login({ site, onLogin }: { site: SiteInfo | null; onLogi
   const [sendingLoginCode, setSendingLoginCode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [bootstrapToken, setBootstrapToken] = useState("");
+  const [consent, setConsent] = useState(false);
   const [regCode, setRegCode] = useState("");
   const [countdown, setCountdown] = useState(0);
   const [sendingCode, setSendingCode] = useState(false);
@@ -54,8 +56,9 @@ export default function Login({ site, onLogin }: { site: SiteInfo | null; onLogi
           password: pass,
           code: cleanCode,
           inviteCode: inviteCode?.trim() || undefined,
-          tosAccepted: true,
-          privacyAccepted: true,
+          bootstrapToken: site?.bootstrapRequired ? bootstrapToken : undefined,
+          tosAccepted: consent,
+          privacyAccepted: consent,
         });
       }
       await onLogin();
@@ -127,6 +130,8 @@ export default function Login({ site, onLogin }: { site: SiteInfo | null; onLogi
             {mode === "register" && (
               <Field label="密码"><Input type="password" required minLength={10} value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" /></Field>
             )}
+            {mode === "register" && site?.bootstrapRequired && <Field label="站点初始化令牌"><Input type="password" required value={bootstrapToken} onChange={e => setBootstrapToken(e.target.value)} autoComplete="off" /></Field>}
+            {mode === "register" && <label className="text-xs"><input type="checkbox" required checked={consent} onChange={e => setConsent(e.target.checked)} /> 我同意服务条款与隐私政策</label>}
             {mode === "register" && regNeedsCode && (
               <Field label="邮箱验证码">
                 <div className="flex gap-2">
@@ -151,11 +156,12 @@ export default function Login({ site, onLogin }: { site: SiteInfo | null; onLogi
             </Button>
           </form>
           <div className="my-4 flex items-center gap-3 text-[11px] text-muted"><span className="h-px flex-1 bg-line" />或<span className="h-px flex-1 bg-line" /></div>
+          {mode === "login" && (site?.oauth.github || site?.oauth.google) && <label className="text-xs"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /> 首次使用第三方创建账号时，同意服务条款与隐私政策</label>}
           <div className="grid grid-cols-2 gap-2.5">
             <Button variant="ghost" disabled={!site?.oauth.github} title={site?.oauth.github ? "使用 GitHub 账号登录" : "管理员未启用"}
-              onClick={() => { location.href = "/api/auth/oauth?provider=github"; }}><Github size={15} />GitHub</Button>
+              onClick={() => { location.href = "/api/auth/oauth?provider=github" + (consent ? "&consent=1" : ""); }}><Github size={15} />GitHub</Button>
             <Button variant="ghost" disabled={!site?.oauth.google} title={site?.oauth.google ? "使用 Google 账号登录" : "管理员未启用"}
-              onClick={() => { location.href = "/api/auth/oauth?provider=google"; }}><Mail size={15} />Google</Button>
+              onClick={() => { location.href = "/api/auth/oauth?provider=google" + (consent ? "&consent=1" : ""); }}><Mail size={15} />Google</Button>
           </div>
           {mode === "register" && (
             <div className="mt-4">

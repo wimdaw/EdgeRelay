@@ -14,7 +14,7 @@
 import { Hono } from "hono";
 import type { ApiKeyRecord, Env, HandlerCtx } from "../types";
 import { clientIp, requireUser } from "../auth";
-import { assertModelAllowed } from "../api-auth";
+import { assertKeyIp, assertModelAllowed } from "../api-auth";
 import { ApiError, ErrorCode, errorResponse } from "../errors";
 import { getSettings, json } from "../settings";
 import { getPricing } from "../billing";
@@ -175,6 +175,8 @@ playgroundRouter.post("/chat", async (c) => {
 
     // 只认当前账户自己的 Key：指定则校验归属，未指定则取最新可用一条
     const accountKey = await resolveAccountKey(c.env, user.id, String(body.key_id || "") || undefined);
+    assertKeyIp(accountKey, clientIp(hCtx.req));
+    if (accountKey.requiresSigning) throw new ApiError(403, ErrorCode.SIGNATURE_INVALID, "签名 Key 请通过 API 使用");
     assertModelAllowed(accountKey, model);
 
     const pricing = await getPricing(c.env, model);
@@ -225,6 +227,8 @@ async function prepareMediaCall(c: any, keyId?: string): Promise<{ auth: MediaAu
   const hCtx: HandlerCtx = { env, req: c.req as any };
   const user = await requireUser(hCtx);
   const accountKey = await resolveAccountKey(env, user.id, keyId);
+  assertKeyIp(accountKey, clientIp(hCtx.req));
+  if (accountKey.requiresSigning) throw new ApiError(403, ErrorCode.SIGNATURE_INVALID, "签名 Key 请通过 API 使用");
   const rpm = await checkKeyRpm(env, accountKey.id);
   if (!rpm.ok) {
     throw new ApiError(429, ErrorCode.RATE_LIMITED, `操练场每分钟最多 ${RPM_LIMIT} 次，请稍后再试`);
