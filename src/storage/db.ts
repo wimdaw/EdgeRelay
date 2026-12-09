@@ -354,6 +354,17 @@ async function readUserIds(env: any): Promise<string[]> {
   return scanUserIds(env);
 }
 
+/**
+ * 名单的完整视图：在 readUserIds 之上再与用户主记录求并集。
+ * 旧实现在并发注册时丢过 id，那些用户的主记录还在但名单里没有；
+ * 只在后台列表/统计这类低频路径使用，保证存量数据自愈，热路径仍走 readUserIds。
+ */
+async function readAllUserIds(env: any): Promise<string[]> {
+  const known = await readUserIds(env);
+  const scanned = await scanUserIds(env);
+  return Array.from(new Set([...known, ...scanned]));
+}
+
 /** 幂等加入名单：单键条件创建，并发注册不会互相覆盖 */
 export async function ensureUserInIndex(env: any, id: string): Promise<void> {
   const store = getBlobStore(env);
@@ -424,7 +435,7 @@ export async function updateUser(env: any, id: string, updates: Partial<UserReco
 }
 
 export async function listAllUsers(env: any): Promise<UserRecord[]> {
-  const allIds = await readUserIds(env);
+  const allIds = await readAllUserIds(env);
   // 并发读取，把 N 轮串行往返压成 N/12 轮
   const users = await mapLimit(allIds, 12, async (id) => await getUserById(env, id));
   return users.filter((u): u is UserRecord => !!u);

@@ -91,6 +91,9 @@ try {
   await store.delete("idx:users:all");
   for(const b of (await store.list({prefix:"idx:users:member:"})).blobs||[])await store.delete(b.key);
   assert.equal(await db.hasAnyUser(env),true,"成员键被清掉后仍应能从用户记录判定已初始化");
+  // 旧实现丢过 id 的存量用户（有主记录、名单里没有）必须在后台列表中自愈出现
+  await store.setJSON("user:orphan-user",{id:"orphan-user",email:"orphan@example.test",passwordHash:"x",role:"user",status:"active",createdAt:now});
+  assert((await db.listAllUsers(env)).some(u=>u.id==="orphan-user"),"主记录存在但名单缺失的用户应出现在后台列表");
 
   /* ---- 并发用量：全站日汇总不能丢计数（旧实现读改写会互相覆盖） ---- */
   const day="2026-01-02",stamp=Math.floor(new Date(day+"T12:00:00Z").getTime()/1000);
