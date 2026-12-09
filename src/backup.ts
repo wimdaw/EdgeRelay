@@ -9,7 +9,7 @@
  */
 import type { Env, UserRecord } from "./types";
 import { getBlobStore, type BlobStore } from "./storage/blob-store";
-import { getSession, getUserById, invalidateStorageCaches } from "./storage/db";
+import { getSession, getUserById, ensureUserInIndex, invalidateStorageCaches } from "./storage/db";
 import { ApiError, ErrorCode } from "./errors";
 
 export const BACKUP_FORMAT = "edgerelay-backup";
@@ -189,12 +189,8 @@ export async function restoreBackupData(
     await store.setJSON(`user:${admin.id}`, admin);
     await store.setJSON(`idx:user:email:${encodeURIComponent(admin.email.trim().toLowerCase())}`, { userId: admin.id });
 
-    const rawIndex = await store.get("idx:users:all", { type: "json", consistency: "strong" });
-    const userIds: string[] = Array.isArray(rawIndex) ? rawIndex.filter((id): id is string => typeof id === "string") : [];
-    if (!userIds.includes(admin.id)) {
-      userIds.unshift(admin.id);
-      await store.setJSON("idx:users:all", userIds);
-    }
+    // 名单权威数据是每用户成员键：恢复时按成员键补齐当前管理员，不再重写整份数组。
+    await ensureUserInIndex(env, admin.id);
   }
 
   // 4. 其它设备的会话在清空时已全部删除，这里只恢复当前浏览器会话

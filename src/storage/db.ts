@@ -311,11 +311,73 @@ export async function getUserById(env: any, id: string): Promise<UserRecord | nu
   });
 }
 
+/**
+ * 用户名单
+ *
+ * 历史实现是「读整份 idx:users:all 数组 → unshift → 写回」，两个并发注册会互相覆盖，
+ * 丢掉其中一条 id：用户记录还在，但后台列表、统计里从此看不到他。
+ *
+ * 现在权威数据是每用户一个独立键 `idx:users:member:<id>`：
+ *  - 写入是单键条件创建，天然原子，并发注册互不干扰；
+ *  - 名单读取只需一次前缀 list，成本与用户数线性相关，不会像整份数组那样每写一次就重写全量。
+ * 旧数组键仍会尽力维护（unshift），供回滚与旧读者使用，但不再作为判定依据。
+ */
+const USER_INDEX = "idx:users:all";
+const USER_MEMBER_PREFIX = "idx:users:member:";
+const jsonOpts = { type: "json", consistency: "strong" } as const;
+
+/** 扫描用户主记录前缀，用于名单缺失时的重建（含升级前的存量站点） */
+async function scanUserIds(env: any): Promise<string[]> {
+  const store = getBlobStore(env);
+  const res = await store.list({ prefix: "user:", paginate: true, consistency: "strong" });
+  return (res.blobs || [])
+    .map((b) => b.key.slice("user:".length))
+    .filter((id) => !!id && !id.includes(":"));
+}
+
+/** 兼容读取旧数组键 */
+async function legacyUserIds(env: any): Promise<string[]> {
+  const legacy = await getBlobStore(env).get(USER_INDEX, jsonOpts);
+  return Array.isArray(legacy) ? legacy.filter((id: unknown): id is string => typeof id === "string") : [];
+}
+
+async function memberIds(env: any): Promise<string[]> {
+  const res = await getBlobStore(env).list({ prefix: USER_MEMBER_PREFIX, paginate: true, consistency: "strong" });
+  return (res.blobs || []).map((b) => b.key.slice(USER_MEMBER_PREFIX.length)).filter(Boolean);
+}
+
+async function readUserIds(env: any): Promise<string[]> {
+  // 成员键是权威数据；旧数组键（升级前的存量站点、历史备份）只做只读合并，不在这里回写，
+  // 避免一次读取触发上千次写。已删除用户的记录不存在，listAllUsers 会自然过滤掉。
+  const ids = Array.from(new Set([...(await memberIds(env)), ...(await legacyUserIds(env))]));
+  if (ids.length) return ids;
+  return scanUserIds(env);
+}
+
+/** 幂等加入名单：单键条件创建，并发注册不会互相覆盖 */
+export async function ensureUserInIndex(env: any, id: string): Promise<void> {
+  const store = getBlobStore(env);
+  const key = USER_MEMBER_PREFIX + id;
+  if (!(await createOnce(store, key, { id, createdAt: Math.floor(Date.now() / 1000) }))) return;
+  // 旧数组键尽力同步一份（可重建的提示，不作为判定依据）
+  try {
+    const ids = await legacyUserIds(env);
+    if (!ids.includes(id)) await store.setJSON(USER_INDEX, [id, ...ids]);
+  } catch {}
+}
+
+async function removeFromUserIndex(env: any, id: string): Promise<void> {
+  const store = getBlobStore(env);
+  await store.delete(USER_MEMBER_PREFIX + id).catch(() => {});
+  try {
+    const ids = await legacyUserIds(env);
+    if (ids.includes(id)) await store.setJSON(USER_INDEX, ids.filter((x) => x !== id));
+  } catch {}
+}
+
 /** 系统内是否已有用户。用于「首位管理员自举」判定，与 createUser 提权条件保持一致 */
 export async function hasAnyUser(env: any): Promise<boolean> {
-  const store = getBlobStore(env);
-  const idx = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
-  return Array.isArray(idx) && idx.length > 0;
+  return (await readUserIds(env)).length > 0;
 }
 
 export async function createUser(env: any, user: UserRecord, bootstrap = false): Promise<UserRecord> {
@@ -323,8 +385,8 @@ export async function createUser(env: any, user: UserRecord, bootstrap = false):
   const norm = user.email.trim().toLowerCase();
 
   // 检查是否已有用户（如果没有用户，第一位注册者自动赋予 superadmin 角色）
-  const allUsersIdx = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
-  if (!allUsersIdx.length) {
+  const knownIds = await readUserIds(env);
+  if (!knownIds.length) {
     if (!bootstrap) throw new ApiError(403, ErrorCode.FORBIDDEN, "请先完成站点初始化");
     // 同一邮箱可在中断后重新完成初始化，两个不同邮箱不能同时成为首位管理员。
     const claimed = await createOnce(store, "bootstrap:owner", { email: norm });
@@ -338,8 +400,7 @@ export async function createUser(env: any, user: UserRecord, bootstrap = false):
     throw new ApiError(409, ErrorCode.BAD_REQUEST, "该邮箱已注册");
   }
 
-  allUsersIdx.unshift(user.id);
-  await store.setJSON("idx:users:all", allUsersIdx);
+  await ensureUserInIndex(env, user.id);
   userCache.set(user.id, user);
 
   // 初始化个人钱包
@@ -363,8 +424,7 @@ export async function updateUser(env: any, id: string, updates: Partial<UserReco
 }
 
 export async function listAllUsers(env: any): Promise<UserRecord[]> {
-  const store = getBlobStore(env);
-  const allIds: string[] = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
+  const allIds = await readUserIds(env);
   // 并发读取，把 N 轮串行往返压成 N/12 轮
   const users = await mapLimit(allIds, 12, async (id) => await getUserById(env, id));
   return users.filter((u): u is UserRecord => !!u);
@@ -375,10 +435,8 @@ export async function deleteUser(env: any, id: string): Promise<boolean> {
   const cur = await getUserById(env, id);
   if (!cur) return false;
 
-  // 1. 从用户总索引中移除
-  const allIds: string[] = (await store.get("idx:users:all", { type: "json", consistency: "strong" })) || [];
-  const filtered = allIds.filter((x) => x !== id);
-  await store.setJSON("idx:users:all", filtered);
+  // 1. 从用户名单中移除（单键删除，不影响并发注册写入的其它成员键）
+  await removeFromUserIndex(env, id);
 
   // 2. 删除邮箱索引与用户主记录
   const norm = cur.email.trim().toLowerCase();
@@ -849,9 +907,31 @@ export async function addUsageRecord(
   await Promise.all(jobs);
 }
 
-async function updateDailyUsage(env: any, store: any, date: string, record: UsageRecord): Promise<void> {
-  const key = `usage:daily:${date}`;
-  const daily: DailyUsageSummary = (await store.get(key, { type: "json", consistency: "strong" })) || {
+/**
+ * 全站日汇总
+ *
+ * 历史实现是「读整份 usage:daily:${date} → 累加 → 写回」，并发请求互相覆盖，统计少记。
+ * 现在按 record.id 散列到 DAILY_SHARDS 条独立版本链：
+ *  - 每条用量记录只落一个不可覆盖版本（operation = record.id），重试不会重复计数；
+ *  - 分片把并发写摊开，避免同一条链上大量并发追加互相重试；
+ *  - 读取时并行合并各分片，旧覆盖键作为期初值参与合并（升级前的历史数据仍可读）。
+ */
+const DAILY_SHARDS = 8;
+const dailyLegacyKey = (date: string) => `usage:daily:${date}`;
+const dailyShardKey = (date: string, shard: number) => `usage:daily:${date}:s${shard}`;
+
+/** FNV-1a：稳定分片，同一记录永远落在同一分片，幂等标记才有效 */
+function shardOf(id: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % DAILY_SHARDS;
+}
+
+function emptyDaily(date: string): DailyUsageSummary {
+  return {
     date,
     requests: 0,
     successRequests: 0,
@@ -862,28 +942,101 @@ async function updateDailyUsage(env: any, store: any, date: string, record: Usag
     byModel: {},
     byProvider: {},
   };
+}
 
-  daily.requests += 1;
-  if (record.status === "success") daily.successRequests += 1;
-  daily.promptTokens += record.promptTokens || 0;
-  daily.completionTokens += record.completionTokens || 0;
-  daily.totalCostUsd += record.costUsd || 0;
-  daily.totalLatencyMs += record.latencyMs || 0;
+function normalizeDaily(date: string, raw: any): DailyUsageSummary {
+  const base = emptyDaily(date);
+  if (!raw || typeof raw !== "object") return base;
+  return {
+    date: typeof raw.date === "string" ? raw.date : date,
+    requests: Number(raw.requests) || 0,
+    successRequests: Number(raw.successRequests) || 0,
+    promptTokens: Number(raw.promptTokens) || 0,
+    completionTokens: Number(raw.completionTokens) || 0,
+    totalCostUsd: Number(raw.totalCostUsd) || 0,
+    totalLatencyMs: Number(raw.totalLatencyMs) || 0,
+    byModel: raw.byModel && typeof raw.byModel === "object" ? raw.byModel : {},
+    byProvider: raw.byProvider && typeof raw.byProvider === "object" ? raw.byProvider : {},
+  };
+}
+
+function addToDaily(daily: DailyUsageSummary, record: UsageRecord): DailyUsageSummary {
+  const next: DailyUsageSummary = {
+    ...daily,
+    byModel: { ...daily.byModel },
+    byProvider: { ...daily.byProvider },
+    requests: daily.requests + 1,
+    successRequests: daily.successRequests + (record.status === "success" ? 1 : 0),
+    promptTokens: daily.promptTokens + (record.promptTokens || 0),
+    completionTokens: daily.completionTokens + (record.completionTokens || 0),
+    totalCostUsd: daily.totalCostUsd + (record.costUsd || 0),
+    totalLatencyMs: daily.totalLatencyMs + (record.latencyMs || 0),
+  };
 
   const mName = record.publicModel || "unknown";
-  const m = (daily.byModel[mName] = daily.byModel[mName] || { requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 });
-  m.requests += 1;
-  m.promptTokens += record.promptTokens || 0;
-  m.completionTokens += record.completionTokens || 0;
-  m.costUsd += record.costUsd || 0;
+  const before = next.byModel[mName] || { requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 };
+  next.byModel[mName] = {
+    requests: before.requests + 1,
+    promptTokens: before.promptTokens + (record.promptTokens || 0),
+    completionTokens: before.completionTokens + (record.completionTokens || 0),
+    costUsd: before.costUsd + (record.costUsd || 0),
+  };
 
   const pName = record.providerId || "unknown";
-  const p = (daily.byProvider[pName] = daily.byProvider[pName] || { requests: 0, promptTokens: 0, completionTokens: 0 });
-  p.requests += 1;
-  p.promptTokens += record.promptTokens || 0;
-  p.completionTokens += record.completionTokens || 0;
+  const p = next.byProvider[pName] || { requests: 0, promptTokens: 0, completionTokens: 0 };
+  next.byProvider[pName] = {
+    requests: p.requests + 1,
+    promptTokens: p.promptTokens + (record.promptTokens || 0),
+    completionTokens: p.completionTokens + (record.completionTokens || 0),
+  };
 
-  await store.setJSON(key, daily);
+  return next;
+}
+
+/** 合并两份汇总（读取分片与旧键时使用） */
+function mergeDaily(date: string, a: DailyUsageSummary, b: DailyUsageSummary): DailyUsageSummary {
+  const merged = normalizeDaily(date, a);
+  const other = normalizeDaily(date, b);
+  const out: DailyUsageSummary = {
+    ...merged,
+    byModel: { ...merged.byModel },
+    byProvider: { ...merged.byProvider },
+    requests: merged.requests + other.requests,
+    successRequests: merged.successRequests + other.successRequests,
+    promptTokens: merged.promptTokens + other.promptTokens,
+    completionTokens: merged.completionTokens + other.completionTokens,
+    totalCostUsd: merged.totalCostUsd + other.totalCostUsd,
+    totalLatencyMs: merged.totalLatencyMs + other.totalLatencyMs,
+  };
+  for (const [name, row] of Object.entries(other.byModel)) {
+    const before = out.byModel[name] || { requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 };
+    out.byModel[name] = {
+      requests: before.requests + (Number(row?.requests) || 0),
+      promptTokens: before.promptTokens + (Number(row?.promptTokens) || 0),
+      completionTokens: before.completionTokens + (Number(row?.completionTokens) || 0),
+      costUsd: before.costUsd + (Number(row?.costUsd) || 0),
+    };
+  }
+  for (const [name, row] of Object.entries(other.byProvider)) {
+    const before = out.byProvider[name] || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    out.byProvider[name] = {
+      requests: before.requests + (Number(row?.requests) || 0),
+      promptTokens: before.promptTokens + (Number(row?.promptTokens) || 0),
+      completionTokens: before.completionTokens + (Number(row?.completionTokens) || 0),
+    };
+  }
+  return out;
+}
+
+async function updateDailyUsage(env: any, store: any, date: string, record: UsageRecord): Promise<void> {
+  const prefix = dailyShardKey(date, shardOf(record.id));
+  await append(
+    store,
+    prefix,
+    record.id,
+    async () => emptyDaily(date),
+    (prev) => addToDaily(normalizeDaily(date, prev), record)
+  );
 }
 
 async function updateRecentUsage(env: any, store: any, record: UsageRecord): Promise<void> {
@@ -905,7 +1058,21 @@ async function updateUserDailyUsage(env: any, store: any, record: UsageRecord, d
 
 export async function getDailyUsage(env: any, date: string): Promise<DailyUsageSummary | null> {
   const store = getBlobStore(env);
-  return await store.get(`usage:daily:${date}`, { type: "json", consistency: "strong" });
+  // 旧覆盖键（升级前写入的日期）作为期初值，与各分片并行合并
+  const legacy = normalizeDaily(date, await store.get(dailyLegacyKey(date), jsonOpts));
+  const shards = await Promise.all(
+    Array.from({ length: DAILY_SHARDS }, (_, n) =>
+      current(store, dailyShardKey(date, n), async () => emptyDaily(date))
+    )
+  );
+  let total = legacy;
+  let versions = 0;
+  for (const row of shards) {
+    versions += row.version;
+    if (row.version) total = mergeDaily(date, total, row.value);
+  }
+  if (!versions && !legacy.requests && !Object.keys(legacy.byModel).length) return null;
+  return total;
 }
 
 export async function getUserUsageRecords(env: any, userId: string, date: string): Promise<UsageRecord[]> {

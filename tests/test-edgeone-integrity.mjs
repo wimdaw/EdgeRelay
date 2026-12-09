@@ -20,8 +20,9 @@ try {
     export * as access from "./src/api-auth";
     export { publicIPv4 } from "./src/public-probe";
     export { getUserSummary } from "./src/storage/user-summary";
+    export * as video from "./src/video";
   `},platform:"node",target:"node20",bundle:true,format:"esm",outfile,external:["@edgeone/pages-blob","wreq-js","@wreq-js/binding-linux-x64-gnu"],banner:{js:"import {createRequire} from 'node:module';const require=createRequire(import.meta.url);"}});
-  const {app,db,billing,backups,storage,settings,money,secrets,access,publicIPv4,getUserSummary} = await import(pathToFileURL(outfile).href);
+  const {app,db,billing,backups,storage,settings,money,secrets,access,publicIPv4,getUserSummary,video} = await import(pathToFileURL(outfile).href);
   const env={USE_MEMORY_STORE:"1",ENCRYPTION_KEY:"fixture-encryption-secret",SESSION_SECRET:"fixture-cookie-secret",ADMIN_BOOTSTRAP_TOKEN:"fixture-install",PUBLIC_BASE_URL:"https://site.example.test"};
   const c={env}; const kv=storage.getKV(env),store=storage.getBlobStore(env);
   const encrypted = await secrets.encryptSecret(env,"fixture-data");
@@ -73,6 +74,61 @@ try {
   for(let n=0;n<201;n++)await db.addUsageRecord(env,{id:"u"+n,requestId:"r"+n,userId:uid,publicModel:"demo",status:"success",httpStatus:200,promptTokens:2,completionTokens:1,costUsd:0,createdAt:now});
   assert.equal((await getUserSummary(env,uid,today)).requests,201);
   assert.equal((await db.getUserUsageRecords(env,uid,today)).length,200);
+
+  /* ---- 并发注册：名单不能丢 id（旧实现整份数组读改写会互相覆盖） ---- */
+  const racers=Array.from({length:6},(_,n)=>"racer-"+n);
+  await Promise.all(racers.map((id)=>db.createUser(env,{id,email:id+"@example.test",passwordHash:"x",role:"user",status:"active",createdAt:now})));
+  const listed=(await db.listAllUsers(env)).map(u=>u.id);
+  for(const id of racers)assert(listed.includes(id),"并发注册的用户必须留在名单中: "+id);
+  assert(listed.includes(uid)&&listed.includes(owner),"并发注册不能冲掉已有用户");
+  assert.equal((await db.getUserByEmail(env,"racer-3@example.test")).id,"racer-3");
+  assert.equal(await db.deleteUser(env,"racer-0"),true);
+  assert(!(await db.listAllUsers(env)).some(u=>u.id==="racer-0"),"删除后名单中不再出现");
+  await db.createUser(env,{id:"racer-0",email:"racer-0@example.test",passwordHash:"x",role:"user",status:"active",createdAt:now});
+  assert((await db.listAllUsers(env)).some(u=>u.id==="racer-0"),"删除后可重新加入名单");
+  assert.equal(await db.hasAnyUser(env),true);
+  // 名单缺失时按用户主记录重建，不能误判为「未初始化」而重新开放自举
+  await store.delete("idx:users:all");
+  for(const b of (await store.list({prefix:"idx:users:member:"})).blobs||[])await store.delete(b.key);
+  assert.equal(await db.hasAnyUser(env),true,"成员键被清掉后仍应能从用户记录判定已初始化");
+
+  /* ---- 并发用量：全站日汇总不能丢计数（旧实现读改写会互相覆盖） ---- */
+  const day="2026-01-02",stamp=Math.floor(new Date(day+"T12:00:00Z").getTime()/1000);
+  const burst=Array.from({length:40},(_,n)=>({id:"burst-"+n,requestId:"burst-req-"+n,userId:uid,publicModel:"burst",providerId:"fixture-provider",status:n%2?"error":"success",httpStatus:n%2?500:200,promptTokens:3,completionTokens:2,costUsd:0.5,latencyMs:10,createdAt:stamp}));
+  await Promise.all(burst.map(r=>db.addUsageRecord(env,r)));
+  const daily=await db.getDailyUsage(env,day);
+  assert(daily,"并发写入后日汇总必须存在");
+  assert.equal(daily.requests,40,"并发写入的日汇总请求数不能丢");
+  assert.equal(daily.successRequests,20,"成功数按状态统计");
+  assert.equal(daily.promptTokens,120);assert.equal(daily.completionTokens,80);
+  assert.equal(daily.totalCostUsd,20);assert.equal(daily.byModel.burst.requests,40);
+  assert.equal(daily.byProvider["fixture-provider"].requests,40);
+  await db.addUsageRecord(env,burst[0]);
+  assert.equal((await db.getDailyUsage(env,day)).requests,40,"重试同一条记录不得重复累加");
+  // 历史覆盖键仍可读，并与新计数合并
+  const legacyDay="2025-12-31";
+  await store.setJSON("usage:daily:"+legacyDay,{date:legacyDay,requests:7,successRequests:6,promptTokens:1,completionTokens:1,totalCostUsd:1,totalLatencyMs:0,byModel:{old:{requests:7,promptTokens:1,completionTokens:1,costUsd:1}},byProvider:{}});
+  assert.equal((await db.getDailyUsage(env,legacyDay)).requests,7,"历史覆盖键必须继续可读");
+  await db.addUsageRecord(env,{id:"legacy-add",requestId:"legacy-add-req",userId:uid,publicModel:"old",status:"success",httpStatus:200,promptTokens:1,completionTokens:1,costUsd:0,createdAt:Math.floor(new Date(legacyDay+"T12:00:00Z").getTime()/1000)});
+  const merged=await db.getDailyUsage(env,legacyDay);
+  assert.equal(merged.requests,8,"历史计数与新计数合并");
+  assert.equal(merged.byModel.old.requests,8);
+  assert.equal(await db.getDailyUsage(env,"2025-01-01"),null,"没有数据的日期返回 null");
+
+  /* ---- 视频任务：任务数超过旧截断阈值时仍能查到最新任务 ---- */
+  const videoUser="video-owner";
+  for(let n=0;n<340;n++){
+    await video.saveVideoTask(env,{id:"vt-"+n,userId:n%2?videoUser:"other-owner",providerId:"p",providerKeyId:"k",providerSlug:"s",baseUrl:"https://upstream.example.test",model:"m",upstreamModel:"m",upstreamTaskId:"t"+n,status:"completed",progress:100,createdAt:stamp+n});
+  }
+  const mine=await video.listVideoTasks(env,{userId:videoUser,limit:5});
+  assert.equal(mine.length,5);
+  assert(mine.every(t=>t.userId===videoUser),"按用户过滤结果必须属于该用户");
+  assert.equal(mine[0].id,"vt-339","最新任务必须在列表首位（旧实现会截断掉）");
+  const allTasks=await video.listVideoTasks(env,{limit:200});
+  assert.equal(allTasks.length,200);
+  assert.equal(allTasks[0].id,"vt-339","全量列表同样按创建时间倒序");
+  assert.equal((await video.listVideoTasks(env,{userId:"other-owner",limit:3}))[0].id,"vt-338","其它用户也能看到自己的最新任务");
+
   const order={outTradeNo:"fixture-order",amount:2,userId:uid,channel:"alipay",createdAt:now,status:"pending"};
   await kv.put("epay:order:"+order.outTradeNo,JSON.stringify(order),{expirationTtl:3600});
   await kv.put("video:task:fixture","{}",{expirationTtl:3600});await kv.put("emailcode:fixture","placeholder",{expirationTtl:60});

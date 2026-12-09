@@ -14,6 +14,7 @@ import { requireSecret } from "./secrets";
 import type { Env, UpstreamRoute } from "./types";
 import { egressFetch, resolveEgress, type Egress } from "./egress";
 import { getKV } from "./storage/blob-store";
+import { mapLimit } from "./storage/cache";
 import { decryptSecret } from "./crypto";
 import { getProviderKeysAll } from "./storage/db";
 
@@ -572,7 +573,12 @@ if(state.status!=='completed'&&state.status!=='failed'&&state.status!=='cancelle
 /* 任务列表（管理端巡检 / 客户端查询）                                      */
 /* ==================================================================== */
 
-/** 列出视频任务：可按用户过滤，按创建时间倒序 */
+/**
+ * 列出视频任务：可按用户过滤，按创建时间倒序
+ *
+ * 不能先截断再按用户过滤：KV list 的顺序不保证按时间，截断后新任务可能根本扫不到
+ * （普通用户查自己的列表时尤其明显）。这里完整扫描全部任务键，按用户过滤后再排序截断。
+ */
 export async function listVideoTasks(
   env: Env,
   opts: { userId?: string; limit?: number } = {}
@@ -580,21 +586,23 @@ export async function listVideoTasks(
   const limit = Math.min(200, Math.max(1, opts.limit ?? 20));
   let names: string[] = [];
   try {
-    const res = await getKV(env).list({ prefix: "video:task:" });
-    names = res.keys.map((k) => k.name);
+    const kv = getKV(env);
+    let cursor: string | undefined;
+    do {
+      const res = await kv.list({ prefix: "video:task:", cursor });
+      names.push(...res.keys.map((k) => k.name));
+      cursor = res.list_complete ? undefined : res.cursor;
+    } while (cursor);
   } catch {
     return [];
   }
 
-  const ids = names.map((n) => n.slice("video:task:".length)).slice(0, 300);
-  const records: VideoTaskRecord[] = [];
-  for (const id of ids) {
-    const rec = await loadVideoTask(env, id);
-    if (!rec) continue;
-    if (opts.userId && rec.userId !== opts.userId) continue;
-    records.push(rec);
-  }
-  records.sort((a, b) => b.createdAt - a.createdAt);
+  const ids = names.map((n) => n.slice("video:task:".length));
+  const loaded = await mapLimit(ids, 12, async (id) => await loadVideoTask(env, id));
+  const records = loaded.filter(
+    (rec): rec is VideoTaskRecord => !!rec && (!opts.userId || rec.userId === opts.userId)
+  );
+  records.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   return records.slice(0, limit);
 }
 
