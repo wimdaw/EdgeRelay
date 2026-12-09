@@ -18,6 +18,7 @@ import { getSettings } from "../settings";
 import { planModelRoutes, buildRoutesFromPlan } from "../router";
 import { getPricing, hold, settle, releaseHold, estimateCost, type Pricing } from "../billing";
 import { buildHeaders, resolveTarget, joinApiPath, RETRYABLE_STATUS, estimateTokens, sanitizeUpstreamBody } from "../providers";
+import { isOpenCode, isOpenCodeBase, isClientOnlyModel, requestOpenCodeChat } from "../opencode";
 import { egressFetch, resolveEgress } from "../egress";
 import { recordKeySuccess, recordKeyFailure, readKeyHealth } from "../key-health";
 import { uuid, sha256Hex, decryptSecret } from "../crypto";
@@ -314,6 +315,11 @@ export async function runChatPipeline(
       routes.push(...buildRoutesFromPlan(env, plan, keys, health));
     }
     if (!routes.length) {
+      if (plans.length && plans.every(({ provider }) => isOpenCode(provider.slug, provider.kind))) {
+        if (plans.every(({ model }) => isClientOnlyModel(model.upstreamModel)))
+          throw new ApiError(403, ErrorCode.MODEL_NOT_ALLOWED, "该免费模型仅限 OpenCode 客户端使用");
+        throw new ApiError(503, ErrorCode.UPSTREAM_ERROR, "OpenCode 未配置可用的上游 API Key，请联系管理员");
+      }
       throw new ApiError(404, ErrorCode.MODEL_NOT_FOUND, `模型 ${publicModel} 不存在或暂无可用上游`);
     }
 
@@ -399,12 +405,12 @@ export async function runChatPipeline(
       // 换下一个 Key 比原地等待 1.5s/3s 快得多，故障转移延迟从 ~4.5s/路由降到 ~0
       const routeRetries = routeIdx + 1 < candidateRoutes.length ? 1 : PER_ROUTE_RETRIES;
       try {
-        const egress = await resolveEgress(env, route.egressUrl);
-        const isOpencode = route.providerKind === "opencode" || route.providerSlug === "opencode";
+        const isOpencode = isOpenCode(route.providerSlug, route.providerKind);
+        const egress = isOpencode ? null : await resolveEgress(env, route.egressUrl);
         const isDuckai = route.providerKind === "duckai" || route.providerSlug === "duckai";
-        const isAnthropic = route.providerKind === "anthropic" || route.providerSlug === "anthropic";
-        const oauthType = route.providerKind?.startsWith("oauth:") ? route.providerKind.slice("oauth:".length) : "";
-        const webType = route.providerKind?.startsWith("web:") ? route.providerKind.slice("web:".length) : "";
+        const isAnthropic = !isOpencode && (route.providerKind === "anthropic" || route.providerSlug === "anthropic");
+        const oauthType = !isOpencode && route.providerKind?.startsWith("oauth:") ? route.providerKind.slice("oauth:".length) : "";
+        const webType = !isOpencode && route.providerKind?.startsWith("web:") ? route.providerKind.slice("web:".length) : "";
 
         let resp: Response | null = null;
         if (webType) {
@@ -434,18 +440,10 @@ export async function runChatPipeline(
             refreshToken,
           });
         } else if (isOpencode) {
-          const { proxyOpenCodeRequest, resolveOpenCodeUrls, resolveOpenCodeRelay } = await import("../opencode");
-          const mirrors = resolveOpenCodeUrls(env);
-          const relay = resolveOpenCodeRelay(env);
-          resp = await proxyOpenCodeRequest({
-            baseUrl: route.baseUrl || "https://opencode.ai/zen/v1",
-            apiKeys: [],
-            method: "POST",
-            subPath: "chat/completions",
-            body: JSON.stringify({ ...body, model: route.upstreamModel, stream }),
-            mirrorUrls: mirrors,
-            relay,
-          });
+          if (!isOpenCodeBase(route.baseUrl) || route.egressUrl) throw new Error("OpenCode 只接受官方 API 直连");
+          const payload = { ...body, model: route.upstreamModel, stream };
+          if (stream) payload.stream_options = { ...payload.stream_options, include_usage: true };
+          resp = await requestOpenCodeChat(await decryptSecret(env, route.encryptedKey), payload);
         } else if (isDuckai) {
           const { handleDuckAiRequest } = await import("../duckai");
           resp = await handleDuckAiRequest({
@@ -516,7 +514,8 @@ export async function runChatPipeline(
           // 401/402/403 都可能是「该账号/该渠道」的问题（如 Antigravity 账号被 Google 封禁），
           // 只要还有候选路由就继续故障转移，避免一个坏账号拖死整条模型。
           const isAuthOrQuota = resp.status === 401 || resp.status === 402 || resp.status === 403;
-          if (RETRYABLE_STATUS.has(resp.status) || (isAuthOrQuota && attempts < candidateRoutes.length)) {
+          const deniedByOpenCode = isOpencode && (isAuthOrQuota || resp.status === 429);
+          if (!deniedByOpenCode && (RETRYABLE_STATUS.has(resp.status) || (isAuthOrQuota && attempts < candidateRoutes.length))) {
             continue;
           }
           const errText = await resp.text();
@@ -546,7 +545,9 @@ export async function runChatPipeline(
             ip,
             createdAt: Math.floor(Date.now() / 1000),
           }, keyId);
-          return new Response(errText, { status: resp.status, headers: { "content-type": "application/json" } });
+          const errorHeaders = new Headers({ "content-type": "application/json" });
+          if (isOpencode && resp.headers.has("retry-after")) errorHeaders.set("retry-after", resp.headers.get("retry-after")!);
+          return new Response(errText, { status: resp.status, headers: errorHeaders });
         }
 
         await recordSuccess(route);

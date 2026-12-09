@@ -11,6 +11,7 @@ import { ApiError, ErrorCode } from "./errors";
 import { getModels, getProviders } from "./storage/db";
 import { sortKeysByHealth, type HealthMap } from "./key-health";
 import { normalizeUpstreamModel } from "./providers";
+import { isOpenCode, isClientOnlyModel } from "./opencode";
 
 /** 单渠道每次请求最多参与调度的 Key 数（万级 Key 池只做随机抽样，避免全量洗牌开销） */
 export const MAX_KEY_CANDIDATES = 64;
@@ -104,10 +105,8 @@ export function isKeylessProvider(provider: ProviderRecord): boolean {
   // Web 反代渠道不在这里判定：它们「有凭据用凭据、无凭据走匿名」，由 buildRoutesFromPlan 分开处理。
   // 如果这里按 authScheme === "none" 把它们判成免 Key，带 Cookie 的渠道会拿不到加密 Key，
   // 从而静默退化成匿名请求。
-  if (isWebProvider(provider)) return false;
+  if (isWebProvider(provider) || isOpenCode(provider.slug, provider.kind)) return false;
   return (
-    provider.kind === "opencode" ||
-    provider.slug === "opencode" ||
     provider.kind === "duckai" ||
     provider.slug === "duckai" ||
     provider.kind === "kilo" ||
@@ -149,16 +148,18 @@ export function buildRoutesFromPlan(
 ): UpstreamRoute[] {
   const m = plan.model;
   const p = plan.provider;
+  const openCode = isOpenCode(p.slug, p.kind);
+  if (openCode && isClientOnlyModel(m.upstreamModel)) return [];
   if (isKeylessProvider(p)) {
-    // 免 Key 渠道（如 opencode, duckai, kilo）
+    // 免 Key 渠道（如 duckai, kilo）
     return [keylessRoute(m, p)];
   }
 
-  const activeKeys = keys.filter((k) => k.status === "active");
+  const activeKeys = keys.filter((k) => k.status === "active" && (!openCode || k.encryptedKey));
   if (!activeKeys.length) {
     // Web 反代渠道无 Key 时仍要给出路由：geminiweb 等支持匿名访问，
     // 这里直接放行，凭据留空由渠道内部回退到匿名账号。
-    if (isWebProvider(p)) return [keylessRoute(m, p)];
+    if (!openCode && isWebProvider(p)) return [keylessRoute(m, p)];
     return [];
   }
 
@@ -173,7 +174,7 @@ export function buildRoutesFromPlan(
     providerKind: p.kind,
     baseUrl: p.baseUrl,
     egressUrl: p.egressUrl ?? null,
-    authScheme: p.authScheme,
+    authScheme: openCode ? "bearer" : p.authScheme,
     extraHeaders: headers,
     providerKeyId: pk.id,
     encryptedKey: pk.encryptedKey,
@@ -238,7 +239,11 @@ export async function listPublicModels(env: any): Promise<{ id: string; created:
   const providers = await getProviders(env);
   const activeProviders = new Set(providers.filter((p) => p.status === "active").map((p) => p.id));
   const providerMap = new Map(providers.map((p) => [p.id, p]));
-  const activeModels = models.filter((m) => m.enabled === 1 && activeProviders.has(m.providerId));
+  const activeModels = models.filter((m) => {
+    const p = providerMap.get(m.providerId);
+    return m.enabled === 1 && activeProviders.has(m.providerId) &&
+      !(isOpenCode(p?.slug, p?.kind) && isClientOnlyModel(m.upstreamModel));
+  });
   const names = new Set<string>();
 
   // 只输出可调用的 id：{渠道slug}/{模型名}

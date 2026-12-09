@@ -6,6 +6,7 @@
  *  - 鉴权失败（401/403）直接返回，不回退候选路径——说明网络可达、密钥有问题
  */
 import { probeHttps } from "./public-probe";
+import { isOpenCodeBase, OPENCODE_MODELS } from "./opencode";
 
 export type ConnectivityResult = {
   ok: boolean;
@@ -20,15 +21,17 @@ export async function testUpstreamConnectivity(
   timeoutMs = 15000
 ): Promise<ConnectivityResult> {
   const base = opts.baseUrl.replace(/\/+$/, "");
+  const openCode = isOpenCodeBase(base);
+  if (opts.kind === "opencode" && !openCode) return { ok: false, status: 0, latencyMs: 0, message: "OpenCode 预检仅支持官方端点" };
   const key = opts.key || "";
   const isAnthropic = opts.kind === "anthropic";
-  const authHeaders: Record<string, string> = isAnthropic
+  const authHeaders: Record<string, string> = openCode ? {} : isAnthropic
     ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
     : opts.authScheme === "x-api-key"
     ? { "x-api-key": key }
     : { authorization: `Bearer ${key}` };
 
-  const candidates = isAnthropic ? [`${base}/v1/models`] : [`${base}/models`, `${base}/v1/models`];
+  const candidates = openCode ? [OPENCODE_MODELS] : isAnthropic ? [`${base}/v1/models`] : [`${base}/models`, `${base}/v1/models`];
   let last: ConnectivityResult | null = null;
 
   for (const url of candidates) {
@@ -46,6 +49,8 @@ export async function testUpstreamConnectivity(
       } catch {}
 
       if (res.ok) {
+        if (openCode) return { ok: modelCount !== undefined, status: res.status, latencyMs, modelCount,
+          message: modelCount !== undefined ? "OpenCode 公开目录可达；未验证密钥或推理权限" : "OpenCode 返回的不是模型目录" };
         return {
           ok: true,
           status: res.status,

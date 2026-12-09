@@ -3,12 +3,14 @@
  *
  * 不同渠道的模型来源差异很大：
  *  - web:* / oauth:* 走各自协议的 fetchModels，失败回退内置兜底清单；
- *  - opencode / kilo 只保留免费层的模型；
+ *  - OpenCode 读官方 Chat Completions 目录；Kilo 只保留免费层模型；
  *  - 其余 OpenAI 兼容渠道直接请求 {baseUrl}/v1/models，并剥掉 Google 的 models/ 前缀。
  */
 import type { Env, ProviderRecord } from "./types";
 import { getProviders, getProviderKeysAll } from "./storage/db";
 import { decryptSecret } from "./crypto";
+import { ApiError, ErrorCode } from "./errors";
+import { fetchOpenCodeModels, isOpenCode, isOpenCodeBase } from "./opencode";
 import { joinApiPath, normalizeUpstreamModel } from "./providers";
 import { egressFetch, resolveEgress } from "./egress";
 import { filterProviderModels, augmentProviderModels } from "./model-config";
@@ -17,6 +19,7 @@ export type UpstreamModelList = {
   models: string[];
   note?: string;
   degraded?: boolean;
+  manualSelection?: boolean;
 };
 
 function dedupe(names: string[]): string[] {
@@ -39,6 +42,13 @@ async function fetchProviderUpstreamModelsRaw(
   const providers = await getProviders(env);
   const prov = providers.find((x) => x.id === providerId || x.slug === providerId) ?? null;
   const provKind = prov?.kind || "";
+
+  if (prov && isOpenCode(prov.slug, prov.kind)) {
+    if (!isOpenCodeBase(prov.baseUrl) || prov.egressUrl) throw new ApiError(400, ErrorCode.BAD_REQUEST, "OpenCode 仅支持官方 API 直连，请检查渠道地址与中转设置");
+    const models = await fetchOpenCodeModels();
+    return { provider: prov, list: { models, manualSelection: true,
+      note: "这是官方公开的 Chat Completions 模型目录，不代表当前 Key 有推理权限。请按账号权限和价格勾选模型。" } };
+  }
 
   /* ---- Web 反代渠道 ---- */
   if (provKind.startsWith("web:")) {
@@ -82,41 +92,7 @@ async function fetchProviderUpstreamModelsRaw(
     return { provider: prov, list: { models: dedupe(meta?.defaultModels ?? []), degraded: true } };
   }
 
-  /* ---- 免 Key 渠道：OpenCode 只收免费层 ---- */
   const slug = prov?.slug || prov?.kind || providerId;
-  if (slug === "opencode") {
-    try {
-      const { fetchOpenCodeModels, resolveOpenCodeUrls, resolveOpenCodeRelay } = await import("./opencode");
-      const mirrors = resolveOpenCodeUrls(env);
-      const relay = resolveOpenCodeRelay(env);
-      const res = await fetchOpenCodeModels(prov?.baseUrl || "https://opencode.ai/zen/v1", [], mirrors, undefined, relay);
-      if (res.success && res.data?.data && Array.isArray(res.data.data)) {
-        const freeList = res.data.data
-          .map((m: any) => m.id)
-          .filter((id: string) => typeof id === "string" && (id === "big-pickle" || id.endsWith("-free")));
-        if (freeList.length) return { provider: prov, list: { models: dedupe(freeList) } };
-      }
-    } catch {
-      /* 回退内置清单 */
-    }
-    return {
-      provider: prov,
-      list: {
-        degraded: true,
-        models: [
-          "deepseek-v4.1-flash-free",
-          "big-pickle",
-          "beam-free",
-          "flint-40b-free",
-          "mimo-v2.6-flash-free",
-          "nemotron-3.5-super-vl-free",
-          "nemotron-3.5-lightning-free",
-          "jev-1.13-free",
-          "glm-5.3-flash-free",
-        ],
-      },
-    };
-  }
 
   /* ---- 免 Key 渠道：DuckAI 静态清单 ---- */
   if (slug === "duckai") {

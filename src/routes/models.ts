@@ -4,6 +4,7 @@
 import { Hono } from "hono";
 import type { Env, HandlerCtx } from "../types";
 import { listPublicModels } from "../router";
+import { isOpenCode, isClientOnlyModel } from "../opencode";
 import { requireUser } from "../auth";
 import { errorResponse } from "../errors";
 import { json } from "../settings";
@@ -31,8 +32,10 @@ apiModelsRouter.get("/", async (c) => {
     ]);
     const providerMap = new Map(providers.map((p) => [p.id, p]));
 
-    const activeProviderIds = new Set(providers.filter((p) => p.status === "active").map((p) => p.id));
-    const activeModels = models.filter((m) => activeProviderIds.has(m.providerId));
+    const activeModels = models.filter(m => {
+      const p = providerMap.get(m.providerId);
+      return p?.status === "active" && !(isOpenCode(p.slug, p.kind) && isClientOnlyModel(m.upstreamModel));
+    });
 
     const rows = activeModels.map((m) => {
       const pr = providerMap.get(m.providerId);

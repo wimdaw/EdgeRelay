@@ -51,6 +51,7 @@ import { readKeyHealth } from "../key-health";
 import { mapLimit } from "../storage/cache";
 import { UNIFIED_MODEL_PRIORITY, normalizeModels, planProviderSync } from "../model-config";
 import { fetchProviderUpstreamModels } from "../upstream-models";
+import { OPENCODE_BASE, isOpenCode, isOpenCodeBase } from "../opencode";
 import { editableSettings, adminAuditMeta, visibleAuditMeta } from "../admin-settings";
 import { readEgressTokenEnc, saveEgressToken } from "../egress";
 
@@ -477,7 +478,8 @@ adminRouter.post("/actions", async (c) => {
         // Web 反代渠道允许零凭据创建（如 geminiweb 的匿名模式），凭据可以之后再补
         // OAuth 渠道同样先建渠道、授权成功后再通过 upsert_provider_key 存入 refresh_token
         const isWebKind = kind.startsWith("web:");
-        const isKeyless = isOAuth || isWebKind || p.slug === "opencode" || p.slug === "duckai" || p.slug === "kilo" || p.kind === "opencode" || p.kind === "duckai" || p.kind === "kilo" || p.authScheme === "none";
+        const openCode = isOpenCode(String(p.slug), kind);
+        const isKeyless = !openCode && (isOAuth || isWebKind || p.slug === "duckai" || p.slug === "kilo" || p.kind === "duckai" || p.kind === "kilo" || p.authScheme === "none");
         if (isNew && !p.key && !isKeyless) throw new ApiError(400, ErrorCode.BAD_REQUEST, "添加供应商必须同时录入上游密钥");
         const id = (p.id as string) || uuid();
 
@@ -489,12 +491,14 @@ adminRouter.post("/actions", async (c) => {
           rawEgress === undefined
             ? existingProvider?.egressUrl ?? null
             : String(rawEgress ?? "").trim() || null;
+        if (openCode && (!isOpenCodeBase(String(p.baseUrl)) || egressUrl))
+          throw new ApiError(400, ErrorCode.BAD_REQUEST, "OpenCode 的 API Key 只能用于官方端点直连");
         if (egressUrl && !/^https:\/\//i.test(egressUrl)) {
           throw new ApiError(400, ErrorCode.BAD_REQUEST, "出站中转地址必须是 https 地址");
         }
         // Web 渠道的 authScheme 不参与上游鉴权（凭据由各渠道自行拼 header），保持 bearer 以免
         // 被当成「免 Key 渠道」而忽略已配置的凭据
-        const authScheme = String(p.authScheme ?? (isOAuth ? "oauth" : isAnthropic ? "x-api-key" : isKeyless && !isWebKind ? "none" : "bearer"));
+        const authScheme = openCode ? "bearer" : String(p.authScheme ?? (isOAuth ? "oauth" : isAnthropic ? "x-api-key" : isKeyless && !isWebKind ? "none" : "bearer"));
         const extraHeaders = p.extraHeaders
           ? JSON.stringify(p.extraHeaders)
           : isAnthropic
@@ -505,12 +509,12 @@ adminRouter.post("/actions", async (c) => {
           id,
           name: String(p.name),
           slug: String(p.slug),
-          kind,
-          baseUrl: String(p.baseUrl),
+          kind: openCode ? "opencode" : kind,
+          baseUrl: openCode ? OPENCODE_BASE : String(p.baseUrl),
           egressUrl,
           authScheme,
           extraHeaders,
-          status: (p.status as "active" | "disabled") ?? "active",
+          status: (p.status as "active" | "disabled") ?? (openCode ? existingProvider?.status ?? "disabled" : "active"),
           authorizationRef: (p.authorizationRef as string) ?? null,
           authorizationExpiresAt: (p.authorizationExpiresAt as number) ?? null,
           createdAt: now,
@@ -558,6 +562,9 @@ adminRouter.post("/actions", async (c) => {
         const providers = await getProviders(env);
         const target = providers.find((pr) => pr.id === String(p.id));
         if (!target) throw new ApiError(404, ErrorCode.NOT_FOUND, "渠道不存在");
+        if (p.status === "active" && isOpenCode(target.slug, target.kind) &&
+            !(await getProviderKeysAll(env, target.id)).some(k => k.status === "active" && k.encryptedKey))
+          throw new ApiError(400, ErrorCode.BAD_REQUEST, "请先在 OpenCode 渠道录入有效的 Console API Key");
         target.status = p.status as "active" | "disabled";
         await setProviders(env, providers);
         return done(null, "provider", String(p.id));
@@ -1120,13 +1127,14 @@ adminRouter.post("/actions", async (c) => {
       case "list_upstream_models": {
         const providerId = String(p.providerId || "");
         const { list } = await fetchProviderUpstreamModels(env, providerId);
-        return json({ ok: true, models: list.models, note: list.note, degraded: list.degraded === true });
+        return json({ ok: true, models: list.models, note: list.note, degraded: list.degraded === true, manualSelection: list.manualSelection === true });
       }
 
       case "sync_provider_models": {
         const providerId = String(p.providerId || "");
         const { provider, list } = await fetchProviderUpstreamModels(env, providerId);
         if (!provider) throw new ApiError(404, ErrorCode.NOT_FOUND, "供应商不存在");
+        if (list.manualSelection) throw new ApiError(400, ErrorCode.BAD_REQUEST, "OpenCode 目录包含付费模型，请仅导入手动选择的模型");
         // 上游一个模型都没返回时宁可不动：空列表多半是鉴权或网络失败，
         // 直接按空列表同步会把整条渠道的模型配置误删。
         if (!list.models.length) {
