@@ -62,6 +62,18 @@
 - 所有管理写入（`updateSettings` / `setProviders` / `setModels` / `setPricing`）同步写回快照 + 遗留键，双写保证回滚兼容。
 - 预构建：部署前用脚本把线上数据烘焙进 `config:all`，首个请求也无需重建。
 
+#### Blob 出站预算（2026-12 故障结论）
+- 这个键每个请求都要整读（数十 KB），是 **Blob 数据传输** 的绝对大头。免费套餐只有
+  **10 GB/周期**，强一致读绕开 CDN 每次整包回源，十几万次请求就能打满；超出后平台直接
+  拒绝 Blob 访问（`/health` 正常、所有存储接口 500、`/relay-storage-ready` 返回 503），
+  而且是**账号级**的——同账号其它项目一起挂。
+- 因此读取默认走 `consistency: "eventual"`（CDN 缓存域），写入固定
+  `Cache-Control: max-age=5, stale-while-revalidate=25`：绝大多数请求零回源，后台改配置
+  最多 5 秒可见。**写路径仍然强制 `strong`**（合并补丁前必须读到最新快照，否则并发修改互相覆盖）。
+- 应急开关：设置环境变量 `CONFIG_READ_CONSISTENCY=strong` 可整体退回强一致。
+- 监控：控制台「套餐消耗 → Blob 数据传输」是唯一预警信号；逼近 10 GB 时优先瘦身
+  `config:all`（模型/定价条目）或收窄控制台用量读取窗口（`readUsageLog` 默认 200 条）。
+
 ### 2. 对话热路径两阶段并行（`src/routes/chat.ts`）
 - **RTT1**：API Key 读取 与 全局配置单键 **并行**（1 轮往返）。
 - **RTT2**：渠道 Key 池 + 健康度 + 限流计数（`rl:{keyId}:{minute}` 合并单键）+ 内容安全

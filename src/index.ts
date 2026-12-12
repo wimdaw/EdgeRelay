@@ -53,7 +53,7 @@ app.get("/health", (c) =>
     storage: "edgeone-blob",
     instance: INSTANCE_ID,
     requests: ++instanceRequests,
-    release: "edgeone-opencode-rollback-20261209.1",
+    release: "edgeone-blob-egress-20261212.1",
   })
 );
 

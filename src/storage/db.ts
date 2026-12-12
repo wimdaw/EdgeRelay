@@ -81,10 +81,36 @@ export type ConfigSnapshot = {
   pricing: Record<string, ModelPricingRecord>;
 };
 
-async function loadConfigSnapshot(env: any): Promise<ConfigSnapshot> {
-  return configCache.get("snapshot", async () => {
+/**
+ * config:all 的读取一致性。
+ *
+ * 这个键每个请求都要读，内容是全站 settings + 渠道 + 模型 + 定价（数十 KB），
+ * 是 Blob 出站流量的绝对大头：免费套餐只有 10 GB/周期，强一致读会绕开 CDN、
+ * 每次都整包回源，十来万次请求就能把额度打满（2026-12 线上就是这样被暂停的）。
+ *
+ * - 默认 "eventual"：走 CDN 缓存域，命中时整包不回源；即便没命中，回源也是
+ *   带 ETag 的条件请求（304 无 body），两种情况都比“每次整包下载”便宜。
+ * - 写配置时用 max-age=10 / stale-while-revalidate=30：后台改完最多 10 秒可见，
+ *   又能在请求相对稀疏的情况下拿到较高的缓存命中率（实测线上约 0.08 req/s）。
+ * - 设置 CONFIG_READ_CONSISTENCY=strong 可整体退回强一致（应急开关）。
+ * - 所有【读改写】的写入路径强制走 strong：合并补丁前必须读到最新快照，否则
+ *   并发的两次后台修改会互相覆盖。
+ */
+type ConfigConsistency = "strong" | "eventual";
+
+/** 配置写入后的缓存策略：短缓存 + 后台刷新，改完 10 秒内可见 */
+const CONFIG_WRITE_CACHE_CONTROL = "max-age=10, stale-while-revalidate=30";
+
+function configReadConsistency(env: any): ConfigConsistency {
+  return env?.CONFIG_READ_CONSISTENCY === "strong" ? "strong" : "eventual";
+}
+
+async function loadConfigSnapshot(env: any, consistency?: ConfigConsistency): Promise<ConfigSnapshot> {
+  const mode = consistency ?? configReadConsistency(env);
+  return configCache.get(`snapshot:${mode}`, async () => {
     const store = getBlobStore(env);
-    const snap = (await store.get("config:all", { type: "json", consistency: "strong" })) as Partial<ConfigSnapshot> | null;
+    const readOpts = { type: "json", consistency: mode } as const;
+    const snap = (await store.get("config:all", readOpts)) as Partial<ConfigSnapshot> | null;
     if (
       snap?.settings &&
       Array.isArray(snap.providers) &&
@@ -98,19 +124,19 @@ async function loadConfigSnapshot(env: any): Promise<ConfigSnapshot> {
 
     // 首次（或旧版本遗留）：从独立键并发重建快照并写回，之后热路径只需读单键
     const [rawSettings, rawProviders, rawModels, rawPricing] = await Promise.all([
-      store.get("settings:platform", { type: "json", consistency: "strong" }),
-      store.get("providers:all", { type: "json", consistency: "strong" }),
-      store.get("models:all", { type: "json", consistency: "strong" }),
-      store.get("pricing:all", { type: "json", consistency: "strong" }),
+      store.get("settings:platform", readOpts),
+      store.get("providers:all", readOpts),
+      store.get("models:all", readOpts),
+      store.get("pricing:all", readOpts),
     ]);
     if (!rawProviders || !rawModels || !rawPricing) {
       await seedInitialData(env);
     }
     const [, providers2, models2, pricing2] = await Promise.all([
-      store.get("settings:platform", { type: "json", consistency: "strong" }),
-      store.get("providers:all", { type: "json", consistency: "strong" }),
-      store.get("models:all", { type: "json", consistency: "strong" }),
-      store.get("pricing:all", { type: "json", consistency: "strong" }),
+      store.get("settings:platform", readOpts),
+      store.get("providers:all", readOpts),
+      store.get("models:all", readOpts),
+      store.get("pricing:all", readOpts),
     ]);
     const mergedSettings: PlatformSettings = { ...DEFAULT_SETTINGS, ...(rawSettings || {}) };
     mergedSettings.auditLogRetentionDays = clampAuditRetentionDays(mergedSettings.auditLogRetentionDays);
@@ -120,7 +146,7 @@ async function loadConfigSnapshot(env: any): Promise<ConfigSnapshot> {
       models: (models2 || []) as ModelRouteRecord[],
       pricing: ((pricing2 || {}) as Record<string, ModelPricingRecord>),
     };
-    await store.setJSON("config:all", built);
+    await store.setJSON("config:all", built, { cacheControl: CONFIG_WRITE_CACHE_CONTROL });
     return built;
   });
 }
@@ -131,16 +157,18 @@ async function saveConfigSnapshot(
   patch: Partial<ConfigSnapshot>
 ): Promise<ConfigSnapshot> {
   const store = getBlobStore(env);
-  const cur = await loadConfigSnapshot(env);
+  // 合并补丁必须基于最新快照，否则并发的两次后台修改会互相覆盖
+  const cur = await loadConfigSnapshot(env, "strong");
   const next: ConfigSnapshot = { ...cur, ...patch };
-  await store.setJSON("config:all", next);
-  configCache.set("snapshot", next);
+  const writeOpts = { cacheControl: CONFIG_WRITE_CACHE_CONTROL };
+  await store.setJSON("config:all", next, writeOpts);
+  for (const mode of ["strong", "eventual"] as const) configCache.set(`snapshot:${mode}`, next);
   // 同步遗留键（备份/旧版兼容）
   const jobs: Promise<unknown>[] = [];
-  if (patch.settings) jobs.push(store.setJSON("settings:platform", patch.settings));
-  if (patch.providers) jobs.push(store.setJSON("providers:all", patch.providers));
-  if (patch.models) jobs.push(store.setJSON("models:all", patch.models));
-  if (patch.pricing) jobs.push(store.setJSON("pricing:all", patch.pricing));
+  if (patch.settings) jobs.push(store.setJSON("settings:platform", patch.settings, writeOpts));
+  if (patch.providers) jobs.push(store.setJSON("providers:all", patch.providers, writeOpts));
+  if (patch.models) jobs.push(store.setJSON("models:all", patch.models, writeOpts));
+  if (patch.pricing) jobs.push(store.setJSON("pricing:all", patch.pricing, writeOpts));
   await Promise.all(jobs);
   return next;
 }
@@ -150,7 +178,8 @@ export async function getSettings(env?: any): Promise<PlatformSettings> {
 }
 
 export async function updateSettings(env: any, patch: Partial<PlatformSettings>): Promise<PlatformSettings> {
-  const cur = await getSettings(env);
+  // 读改写必须基于强一致快照，避免把 5 秒内其它管理员的修改盖掉
+  const cur = (await loadConfigSnapshot(env, "strong")).settings;
   const updated: PlatformSettings = { ...cur, ...patch };
   for (const key of ["password", "adminPassword", "smtpPassword", "refreshToken", "clientSecret", "action"]) delete (updated as Record<string, unknown>)[key];
   updated.auditLogRetentionDays = clampAuditRetentionDays(updated.auditLogRetentionDays);
@@ -167,7 +196,7 @@ export async function setProviders(env: any, list: ProviderRecord[]): Promise<vo
 }
 
 export async function upsertProvider(env: any, provider: ProviderRecord): Promise<void> {
-  const list = await getProviders(env);
+  const list = (await loadConfigSnapshot(env, "strong")).providers;
   const idx = list.findIndex((p) => p.id === provider.id);
   const next = list.slice();
   if (idx >= 0) {
@@ -179,7 +208,7 @@ export async function upsertProvider(env: any, provider: ProviderRecord): Promis
 }
 
 export async function deleteProvider(env: any, providerId: string): Promise<void> {
-  const providers = await getProviders(env);
+  const providers = (await loadConfigSnapshot(env, "strong")).providers;
   await setProviders(
     env,
     providers.filter((p) => p.id !== providerId)
@@ -240,7 +269,7 @@ export async function setModels(env: any, list: ModelRouteRecord[]): Promise<voi
 }
 
 export async function upsertModel(env: any, model: ModelRouteRecord): Promise<void> {
-  const list = await getModels(env);
+  const list = (await loadConfigSnapshot(env, "strong")).models;
   const idx = list.findIndex((m) => m.id === model.id);
   const next = list.slice();
   if (idx >= 0) {
@@ -259,7 +288,7 @@ export async function upsertModel(env: any, model: ModelRouteRecord): Promise<vo
 }
 
 export async function deleteModel(env: any, modelId: string): Promise<void> {
-  const models = await getModels(env);
+  const models = (await loadConfigSnapshot(env, "strong")).models;
   const target = models.find((m) => m.id === modelId);
   const remaining = models.filter((m) => m.id !== modelId);
   await setModels(env, remaining);
@@ -274,7 +303,7 @@ export async function getAllPricing(env: any): Promise<Record<string, ModelPrici
 }
 
 export async function setPricing(env: any, pricing: ModelPricingRecord): Promise<void> {
-  const map = await getAllPricing(env);
+  const map = (await loadConfigSnapshot(env, "strong")).pricing;
   await saveConfigSnapshot(env, { pricing: { ...map, [pricing.publicName]: pricing } });
 }
 
@@ -285,7 +314,7 @@ export async function setPricingMap(env: any, pricing: Record<string, ModelPrici
 
 /** 删除某对外名的定价；返回是否确实存在并已删除 */
 export async function deletePricing(env: any, publicName: string): Promise<boolean> {
-  const map = await getAllPricing(env);
+  const map = (await loadConfigSnapshot(env, "strong")).pricing;
   if (!(publicName in map)) return false;
   const next = { ...map };
   delete next[publicName];
